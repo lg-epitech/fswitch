@@ -13,25 +13,35 @@ use ntfs_ops::{
 use serde::Serialize;
 
 use crate::target::TargetFs;
-use crate::{CORRUPTION, Command, EntryType, Migrate, OK, Plan, REFUSED, WARNINGS};
+use crate::{CORRUPTION, Command, Conversion, EntryType, Migrate, OK, REFUSED, Source, WARNINGS};
+
+/// Whether `error` says that the volume is too damaged to open, rather than that it is not
+/// one to open at all.
+pub(crate) fn is_damage(error: &NtfsError) -> bool {
+    matches!(
+        error,
+        NtfsError::Boot(BootError::Invalid { .. } | BootError::BeyondDevice { .. })
+            | NtfsError::MftBootstrap(_)
+            | NtfsError::OutOfVolume { .. }
+            | NtfsError::Unmapped { .. }
+            | NtfsError::TooLarge(_)
+    )
+}
 
 pub(crate) fn run(
     reader: &dyn BlockReader,
     command: &Command,
+    source: &Source,
     out: &mut impl Write,
 ) -> Result<u8, Box<dyn Error>> {
-    let source = command.source();
     let model = match VolumeModel::open(reader) {
         Ok(model) => model,
         // To an audit, a volume too damaged to open is a finding and not a refusal, and it is
         // the same finding to whoever asks whether the volume can be converted.
-        Err(
-            error @ (NtfsError::Boot(BootError::Invalid { .. } | BootError::BeyondDevice { .. })
-            | NtfsError::MftBootstrap(_)
-            | NtfsError::OutOfVolume { .. }
-            | NtfsError::Unmapped { .. }
-            | NtfsError::TooLarge(_)),
-        ) if matches!(command, Command::Audit(_) | Command::Migrate { .. }) => {
+        Err(error)
+            if is_damage(&error)
+                && matches!(command, Command::Audit(_) | Command::Migrate { .. }) =>
+        {
             eprintln!("fst: {}: {error}", source.device.display());
             return Ok(CORRUPTION);
         }
@@ -154,32 +164,36 @@ pub(crate) fn run(
             step: Migrate::Plan(plan),
         } => {
             let audit = ntfs_ops::audit(reader, &model, &index);
-            let report = match plan.to {
-                TargetFs::Ext4 => plan_ext4(&model, &audit, &index, plan),
+            let conversion = &plan.conversion;
+            let planned = match conversion.to {
+                TargetFs::Ext4 => ext4_plan::plan(&model, &audit, &index, &conversion.options()),
             };
-            if json {
-                print_json(out, &report)?;
-            } else {
-                print_plan(out, &report)?;
-            }
-            match &report.refusals[..] {
-                [] => OK,
-                refusals
-                    if refusals
-                        .iter()
-                        .any(|refused| refused.refusal.is_corruption()) =>
-                {
-                    CORRUPTION
-                }
-                _ => REFUSED,
-            }
+            let planned = planned.map(|planned| planned.budget);
+            PlanReport::new(conversion.to, planned).print(out, json)?
         }
+        // The steps that write open the volume themselves, and for writing.
+        Command::Migrate { .. } => unreachable!("only a plan reads the volume"),
     })
+}
+
+impl Conversion {
+    pub(crate) fn options(&self) -> PlanOptions {
+        PlanOptions {
+            uid: self.uid,
+            gid: self.gid,
+            umask: self.umask,
+            drop_zone_identifier: self.drop_zone_identifier,
+            drop_ads: self.drop_ads,
+            include_system: self.include_system,
+            map_bad_blocks: self.map_bad_blocks,
+            ..PlanOptions::default()
+        }
+    }
 }
 
 /// What `fst migrate plan` prints: what the conversion costs, or why there will be none.
 #[derive(Serialize)]
-struct PlanReport {
+pub(crate) struct PlanReport {
     eligible: bool,
     target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,51 +208,54 @@ struct Refused {
     refusal: Refusal,
 }
 
-fn plan_ext4(
-    model: &VolumeModel,
-    audit: &AuditReport,
-    index: &PathIndex,
-    plan: &Plan,
-) -> PlanReport {
-    let options = PlanOptions {
-        uid: plan.uid,
-        gid: plan.gid,
-        umask: plan.umask,
-        drop_zone_identifier: plan.drop_zone_identifier,
-        drop_ads: plan.drop_ads,
-        include_system: plan.include_system,
-        map_bad_blocks: plan.map_bad_blocks,
-        ..PlanOptions::default()
-    };
-    let (budget, refusals) = match ext4_plan::plan(model, audit, index, &options) {
-        Ok(planned) => (Some(planned.budget), Vec::new()),
-        Err(refusals) => (None, refusals),
-    };
-    let refused = |refusal: Refusal| Refused {
-        message: refusal.to_string(),
-        refusal,
-    };
-    PlanReport {
-        eligible: budget.is_some(),
-        target: plan.to.to_string(),
-        budget,
-        refusals: refusals.into_iter().map(refused).collect(),
+impl PlanReport {
+    pub(crate) fn new(target: TargetFs, planned: Result<PlanBudget, Vec<Refusal>>) -> Self {
+        let (budget, refusals) = match planned {
+            Ok(budget) => (Some(budget), Vec::new()),
+            Err(refusals) => (None, refusals),
+        };
+        let refused = |refusal: Refusal| Refused {
+            message: refusal.to_string(),
+            refusal,
+        };
+        Self {
+            eligible: budget.is_some(),
+            target: target.to_string(),
+            budget,
+            refusals: refusals.into_iter().map(refused).collect(),
+        }
+    }
+
+    /// Prints the report, and returns what to exit with: a volume that is damaged is not
+    /// refused for what it holds.
+    pub(crate) fn print(&self, out: &mut impl Write, json: bool) -> io::Result<u8> {
+        if json {
+            print_json(out, self)?;
+        } else {
+            print_plan(out, self)?;
+        }
+        let damaged = |refused: &Refused| refused.refusal.is_corruption();
+        Ok(match &self.refusals[..] {
+            [] => OK,
+            refusals if refusals.iter().any(damaged) => CORRUPTION,
+            _ => REFUSED,
+        })
     }
 }
 
-fn print_json(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn print_json(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut *out, value)?;
     writeln!(out)
 }
 
 /// A count with its noun, in the plural unless there is one.
-fn count(count: u64, noun: &str) -> String {
+pub(crate) fn count(count: u64, noun: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {noun}{plural}")
 }
 
 /// A byte count in the largest binary unit that leaves it at least 1.
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let Some(unit) = bytes.checked_ilog(1024).filter(|&unit| unit != 0) else {
         return format!("{bytes} B");

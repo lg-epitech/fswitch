@@ -27,7 +27,7 @@ use std::ops::Range;
 use ext4_plan::{BLOCKS_PER_GROUP, Ext4Plan, Group, INODES_PER_BLOCK, Kind, Source};
 use ntfs_core::BlockReader;
 
-use crate::crc::crc32c;
+pub use crate::crc::crc32c;
 use crate::super_gd::{Usage, descriptor, superblock};
 
 /// One 4 KiB block.

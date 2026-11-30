@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ext4-plan",
     "crates/ext4-synth",
+    "crates/fs-migrate",
     "crates/fst",
     "crates/ntfs-core",
     "crates/ntfs-ops",
@@ -21,6 +22,8 @@ publish = false
 # `pure` keeps the build free of C and assembly, as the single static binary requires.
 blake3 = { version = "1", features = ["pure"] }
 clap = { version = "4", features = ["derive"] }
+# For `fs-migrate` alone, which is where the system calls are that std has no wrapper for.
+libc = "0.2"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 # 1.0.100 is the first with `Error::io_error_kind`.

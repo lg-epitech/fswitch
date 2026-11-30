@@ -209,11 +209,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
+name = "fs-migrate"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ext4-plan",
+ "ext4-synth",
+ "libc",
+ "ntfs-core",
+ "ntfs-ops",
+ "rayon",
+ "serde",
+ "testkit",
+ "thiserror",
+]
+
+[[package]]
 name = "fs-tools"
 version = "0.1.0"
 dependencies = [
  "clap",
  "ext4-plan",
+ "fs-migrate",
  "ntfs-core",
  "ntfs-ops",
  "serde",

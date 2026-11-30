@@ -539,3 +539,114 @@ fn refuses_to_plan_for_what_a_conversion_cannot_carry_over() {
     assert_eq!((code, stdout.as_str()), (CORRUPTION, ""));
     assert!(stderr.contains("cannot bootstrap $MFT"), "{stderr}");
 }
+
+#[test]
+fn converts_a_volume_there_and_back_and_to_the_end() {
+    let (path, undo) = (scratch("cli-migrate.img"), scratch("cli-migrate.undo"));
+    let _ = fs::remove_file(&undo);
+    let fixture = populated(&path);
+    let (image, undo_file) = (path.to_str().unwrap(), undo.to_str().unwrap());
+    let kind = || {
+        let mut probe = Command::new("blkid");
+        let probe = probe.args(["-p", "-o", "value", "-s", "TYPE", image]);
+        String::from_utf8(probe.output().unwrap().stdout).unwrap()
+    };
+    let step = |step: &str, flags: &[&str]| {
+        let args = ["migrate", step, image, "--undo-file", undo_file];
+        fst(&[&args, flags].concat())
+    };
+
+    // What a plan refuses is refused the same way, and so is doing without the undo file
+    // for no better reason than not having asked for one. Neither writes a byte.
+    let (code, stdout, _) = step("run", &["--json"]);
+    let report = json(&stdout);
+    assert_eq!((code, &report["eligible"]), (REFUSED, &json("false")));
+    assert_eq!(report["refusals"][0]["blocker"], "alternate_stream");
+    let (code, _, stderr) = fst(&["migrate", "run", image, "--drop-ads", "--no-external-undo"]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("--i-understand"), "{stderr}");
+    assert!(fs::read(&path).unwrap() == fixture.volume.0);
+    assert!(!undo.exists());
+
+    let (code, stdout, stderr) = step("run", &["--drop-ads", "--verify-full", "--json"]);
+    assert_eq!(code, OK, "{stderr}");
+    let report = json(&stdout);
+    assert_eq!(report["undo_file"], undo_file);
+    assert_eq!(report["partition"], json("null"));
+    assert_eq!(report["budget"]["bytes_relocated"], 3 * 4096);
+    assert!(report["timings"]["commit_ms"].is_u64(), "{stdout}");
+    assert_eq!(report["next_steps"].as_array().unwrap().len(), 4);
+    assert_eq!(kind(), "ext4\n");
+
+    // Nothing was interrupted, so there is nothing to settle, either way.
+    let (code, stdout, _) = step("recover", &["--json"]);
+    let report = json(&stdout);
+    assert_eq!(
+        (code, &report["outcome"]),
+        (OK, &json("\"rolled_forward\""))
+    );
+    assert_eq!(report["undo"]["file"], undo_file);
+    let (code, stdout, stderr) = step("rollback", &[]);
+    assert_eq!(code, OK, "{stderr}");
+    let lines = format!(
+        "the undo record was found in {undo_file}\nrolled back: the volume is NTFS again, as \
+         it was before the commit\n"
+    );
+    assert_eq!(stdout, lines);
+    assert_eq!(kind(), "ntfs\n");
+    let (code, stdout, _) = fst(&["audit", image]);
+    assert_eq!(code, OK, "{stdout}");
+    // The undo file went with the rollback. Naming it all the same is worth a warning, and
+    // no more: a volume that no commit ever began on needs none.
+    let (code, stdout, _) = fst(&["migrate", "recover", image, "--direction", "rollback"]);
+    assert_eq!(code, OK);
+    assert_eq!(
+        stdout,
+        "untouched: no commit had begun, and the volume is NTFS as it was\n"
+    );
+    let (code, stdout, _) = step("recover", &[]);
+    assert_eq!(code, WARNINGS);
+    assert!(stdout.starts_with("warning    "), "{stdout}");
+    assert!(
+        stdout.ends_with("the volume is NTFS as it was\n"),
+        "{stdout}"
+    );
+    let (code, _, stderr) = step("rollback", &[]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("no undo record was found"), "{stderr}");
+
+    // Once more, and this time to the end, from where there is no way back.
+    let (code, stdout, stderr) = step("run", &["--drop-ads"]);
+    assert_eq!(code, OK, "{stderr}");
+    assert!(
+        stdout.ends_with("\nconverted to ext4, on probation\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\nUndo file          "), "{stdout}");
+    let (code, stdout, stderr) = step("finalize", &["--htree", "--json"]);
+    assert_eq!(code, OK, "{stderr}");
+    let report = json(&stdout);
+    let fstab = report["fstab"].as_str().unwrap();
+    let line = format!(
+        "UUID={} /mnt/fst_test ext4 defaults,noatime 0 2",
+        report["uuid"].as_str().unwrap()
+    );
+    assert_eq!(fstab, line);
+    let check = Command::new("e2fsck")
+        .args(["-fn", image])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0));
+    for (path, contents) in fixture.files.iter().filter(|(path, _)| !path.contains(':')) {
+        let read = Command::new("debugfs")
+            .args(["-R", &format!("cat {path}"), image])
+            .output();
+        assert!(read.unwrap().stdout == *contents, "{path}");
+    }
+    let (code, _, stderr) = step("rollback", &[]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("no undo record"), "{stderr}");
+    let (code, _, stderr) = step("finalize", &[]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("finalized already"), "{stderr}");
+}

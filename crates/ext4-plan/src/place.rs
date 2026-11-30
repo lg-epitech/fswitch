@@ -77,12 +77,8 @@ pub(crate) fn place<'m>(
     } = span;
     let header = span.header();
 
-    let blocks = |clusters: &Range<u64>| {
-        let block = |cluster: u64| cluster.saturating_mul(ratio).min(total_blocks);
-        block(clusters.start)..block(clusters.end)
-    };
-    let allocated = merged(claims(model, bitmap).iter().map(blocks).collect());
-    let bad = merged(bad_clusters(model).iter().map(blocks).collect());
+    let allocated = allocated(model, bitmap);
+    let bad = merged(bad_clusters(model).iter().map(blocks(boot)).collect());
     let free = subtract(slice::from_ref(&(header..total_blocks)), &allocated);
     let backup_group = geometry::backup_group(&free, groups, header);
     let backup = backup_group.map(|group| {
@@ -196,6 +192,22 @@ pub(crate) fn place<'m>(
     };
     plan.ext4_allocated = invariant::verify(&plan, &free);
     Ok(plan)
+}
+
+/// Turns clusters into the blocks that they are made of, as far as the volume has whole ones.
+fn blocks(boot: &BootSector) -> impl Fn(&Range<u64>) -> Blocks {
+    let ratio = u64::from(boot.cluster_size) / BLOCK_SIZE;
+    let total_blocks = Span::of(boot).total_blocks;
+    move |clusters| {
+        let block = |cluster: u64| cluster.saturating_mul(ratio).min(total_blocks);
+        block(clusters.start)..block(clusters.end)
+    }
+}
+
+/// Every block that NTFS may think allocated, as sorted ranges that neither overlap nor touch.
+pub(crate) fn allocated(model: &VolumeModel, bitmap: &ClusterBitmap) -> Vec<Blocks> {
+    let claims = claims(model, bitmap);
+    merged(claims.iter().map(blocks(&model.boot)).collect())
 }
 
 /// Every run of clusters that NTFS may think allocated: what `$Bitmap` has set, what any

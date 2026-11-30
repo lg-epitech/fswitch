@@ -77,10 +77,14 @@ fs-tools/
 │   │   ├── extent.rs  # Bottom-up extent trees (split >32,768 blocks, UNWRITTEN past VDL)
 │   │   └── dir.rs     # Linear directory blocks + metadata_csum tail, hard links, fast symlinks
 │   ├── fs-migrate/    # Linux storage orchestration (O_EXCL, write-guard, dm-linear, commit)
+│   │   ├── device.rs  # BlockDevice/OsDevice (root, mountinfo, O_EXCL), disk guardrails, CommitShield
 │   │   ├── guard.rs   # 50-LOC runtime write-guard: enforces writes ⊆ (NTFS_free \ H), no discard
 │   │   ├── preview.rs # R/O dm-linear assembly, e2fsck -fn, blkid/wipefs, dumpe2fs, FIEMAP/BLAKE3
 │   │   ├── undo.rs    # Dual-copy CRC32C undo/redo record (host file + FST_UNDO_V1 on-disk)
+│   │   ├── part.rs    # GPT/MBR partition-type change, worked out as writes before the commit
+│   │   ├── seal.rs    # Mount-free reader of the synthesized ext4 + DIP seal verification
 │   │   ├── commit.rs  # 5-step ordered barrier, partition-type update, recover, rollback, finalize
+│   │   ├── sys.rs     # The crate's only `unsafe`: geteuid, sigprocmask, mlock, FIEMAP
 │   │   └── snapshot.rs# (v2) Optional dm-snapshot + snapshot-merge (--probation=snapshot)
 │   └── fst/           # Single static CLI binary (exit codes: 0 ok, 1 warn, 2 corrupt, 3 refused)
 └── testkit/           # (dev-only) mkntfs/Windows fixtures, corruption injector, dm-log-writes harness
@@ -174,7 +178,7 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 
 ### 5.4 Strict Preflight & Refusal Policy (`v1`)
 
-`fst migrate plan` and `fst convert` **hard-refuse** (exit code `3`, actionable diagnostic, zero writes) on any unproven condition:
+`fst migrate plan` and `fst migrate run` **hard-refuse** (exit code `3`, actionable diagnostic, zero writes) on any unproven condition:
 
 - Device mounted anywhere or unable to acquire `O_RDWR | O_EXCL` (checked via `/proc/self/mountinfo` + exclusive open).
 - Dirty `$Volume` flag, unclean/unreplayed `$LogFile` restart area (`RSTR`), or scheduled `chkdsk` *(remedy: clean mount/unmount on `ntfs3` or Windows `chkdsk`; `$LogFile` replay in Rust is a non-goal)*.
@@ -221,10 +225,10 @@ PREFLIGHT (RO) ─▶ PLANNED (fingerprint) ─▶ STAGED (NTFS_free \ H only, f
 ```
 
 - **Dual Undo Storage (Mandatory):** Before `GDT_WRITTEN`, the CRC32C-verified undo/redo record (full aligned before- and after-images of $H$, verified backup VBR location & bytes, partition-type entry, and volume UUID) is persisted to **both** an external host file (`/var/lib/fst/<ntfs-serial>/undo.bin`; same-device-only refused without `--i-understand`) **and** a magic-tagged `FST_UNDO_V1` on-disk copy in the blocks of the immutable file `/.fst/undo`, which the plan reserves in NTFS free space and staging fills with zeroes (`2 + 2 × |H|` blocks: the record's header, the boot sector, and both images of $H$).
-- **Crash Recovery (`fst recover <dev>`):** Never relies on `blkid` (guards against torn 4 KiB writes on 512e disks). Inspects the undo record and Block 0's ext4 UUID:
+- **Crash Recovery (`fst migrate recover <dev>`):** Never relies on `blkid` (guards against torn 4 KiB writes on 512e disks). Inspects the undo record and Block 0's ext4 UUID:
   - Crash before `GDT_WRITTEN` → clean abort, NTFS untouched.
   - Crash during `GDT_WRITTEN` / Block 0 / backup VBR wipe → deterministically **rolls back** to bit-exact NTFS or **rolls forward** to verified ext4.
-- **O(1) Dual-Index Rollback (`fst rollback <dev>`):** While in `COMMITTED / DIP`, verifies that `/.fst/ntfs-anchor` extents are untouched and every migrated inode still holds `EXT4_IMMUTABLE_FL` with `ctime <= commit_ts` and unchanged extents. If intact, restores $H$, the backup VBR, and the partition type from the undo record in milliseconds — returning the **bit-exact pre-commit NTFS volume**. If any seal was broken (e.g., manual `chattr -i` + write), refuses rather than corrupting NTFS. *(Any new files created during probation are discarded on rollback.)*
+- **O(1) Dual-Index Rollback (`fst migrate rollback <dev>`):** While in `COMMITTED / DIP`, verifies that `/.fst/ntfs-anchor` extents are untouched and every migrated inode still holds `EXT4_IMMUTABLE_FL` with `ctime <= commit_ts` and unchanged extents. If intact, restores $H$, the backup VBR, and the partition type from the undo record in milliseconds — returning the **bit-exact pre-commit NTFS volume**. If any seal was broken (e.g., manual `chattr -i` + write), refuses rather than corrupting NTFS. *(Any new files created during probation are discarded on rollback.)*
 - **Finalization (`fst migrate finalize <dev>`):** Removes `EXT4_IMMUTABLE_FL`, zeroes in place the bytes past EOF in the last block of every file that was mapped zero-copy (§5.3), unlinks `/.fst/ntfs-anchor` (reclaiming `$MFT` + anchor space), runs `tune2fs -O has_journal` (and optional `e2fsck -fD` for HTree directories), and prints the recommended `/etc/fstab` line. From this point forward, the volume is a standard journaled Linux ext4 partition with no return to NTFS.
 
 ---
