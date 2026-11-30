@@ -486,6 +486,30 @@ fn refuses_to_plan_for_what_a_conversion_cannot_carry_over() {
     assert_eq!(plan(&image, &[]), refused(&["bad_clusters"]));
     assert_eq!(plan(&image, &["--map-bad-blocks"]), eligible);
 
+    // A journal whose restart pages are torn is in the way, and no damage for all that.
+    let image = scenario("torn");
+    let mut volume = fresh(&image);
+    let logfile = stream_offset(&open(&volume), 2, AttrType::DATA, "");
+    volume.0[logfile] = 0;
+    fs::write(&image, &volume.0).unwrap();
+    assert_eq!(plan(&image, &[]), refused(&["unknown_journal"]));
+
+    // EFS marks a directory in its attributes alone, and the files are looked at even when
+    // the journal is torn.
+    let image = scenario("efs");
+    let mut fixture = populated(&image);
+    let model = open(&fixture.volume);
+    rewrite(&mut fixture.volume, &model, "docs", |attributes| {
+        let value = usize::from(attributes[0][20]);
+        attributes[0][value + 33] |= 0x40;
+    });
+    fs::write(&image, &fixture.volume.0).unwrap();
+    assert_eq!(plan(&image, &["--drop-ads"]), refused(&["encrypted"]));
+    fixture.volume.0[stream_offset(&model, 2, AttrType::DATA, "")] = 0;
+    fs::write(&image, &fixture.volume.0).unwrap();
+    let both = refused(&["unknown_journal", "encrypted"]);
+    assert_eq!(plan(&image, &["--drop-ads"]), both);
+
     // Two files in the same clusters are damage, which is another matter than a refusal.
     let image = scenario("crossed");
     let mut fixture = populated(&image);

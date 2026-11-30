@@ -108,9 +108,10 @@ pub struct Group {
 }
 
 /// The first group past group 0 whose superblock and group descriptor copies would lie
-/// entirely in `free`, so that writing them overwrites nothing of NTFS's.
+/// entirely in `free`, so that writing them overwrites nothing of NTFS's. A superblock
+/// numbers its group in 16 bits, and `e2fsck -b` reads no backup in a group past them.
 pub(crate) fn backup_group(free: &[Blocks], groups: u64, header: u64) -> Option<u64> {
-    (1..groups).find(|group| {
+    (1..groups.min(1 << 16)).find(|group| {
         let start = group * BLOCKS_PER_GROUP;
         covers(free, &(start..start + header))
     })

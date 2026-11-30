@@ -10,7 +10,8 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ext4_plan::{BLOCK_SIZE, Ext4Plan, PlanOptions, Refusal, plan};
 use ext4_synth::{Block, BlockSink, synthesize_header, synthesize_staging};
@@ -26,17 +27,32 @@ fn scratch(name: &str) -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
 
-/// Where to keep an image of `size` bytes called `name`: with the others or, if that is on
-/// a filesystem that has no file so large, as ext4 has none past 16 TiB, wherever the system
-/// keeps temporary files.
-fn roomy(name: &str, size: u64) -> PathBuf {
-    let holds = |path: &PathBuf| {
-        let file = File::create(path);
-        file.and_then(|file| file.set_len(size)).is_ok()
-    };
-    let places = [scratch(name), std::env::temp_dir().join(name)];
-    let place = places.into_iter().find(holds);
-    place.unwrap_or_else(|| panic!("no filesystem here holds a file of {size} bytes"))
+/// A directory that one test of one run has to itself, and that goes with everything in it
+/// however the test ends: the better part of a GiB is not for a test to leave behind.
+struct Roomy(PathBuf);
+
+impl Drop for Roomy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Where to keep an image of `size` bytes: with the others or, if that is on a filesystem
+/// that has no file so large, as ext4 has none past 16 TiB, wherever the system keeps
+/// temporary files. `None` if neither holds one.
+fn roomy(size: u64) -> Option<Roomy> {
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let name = format!("oracle-huge-{}-{run}", process::id());
+    let places = [scratch(&name), std::env::temp_dir().join(&name)];
+    places.into_iter().find_map(|place| {
+        fs::create_dir_all(&place).ok()?;
+        // A place that does not hold the image is cleared away again as this returns.
+        let place = Roomy(place);
+        let probe = File::create(place.0.join("probe"));
+        probe.and_then(|probe| probe.set_len(size)).ok()?;
+        Some(place)
+    })
 }
 
 /// An image file that records which blocks were written to it.
@@ -1026,7 +1042,11 @@ fn volume_past_16_tib_keeps_a_file_past_32_bits_of_block_number() {
     // Clusters of 16 blocks each, on 17 TiB that are all but empty.
     const WIDE: u64 = 16 * CLUSTER as u64;
     const SIZE: u64 = 17 << 40;
-    let path = roomy("oracle-huge.img", SIZE);
+    let Some(place) = roomy(SIZE) else {
+        eprintln!("skipped: no filesystem here holds a file of {SIZE} bytes");
+        return;
+    };
+    let path = place.0.join("oracle-huge.img");
     format(&path, SIZE, WIDE as usize, false);
     ntfscp(&path, "high.bin", None, b"");
     let volume = FileReader::open(&path).unwrap();
@@ -1077,8 +1097,4 @@ fn volume_past_16_tib_keeps_a_file_past_32_bits_of_block_number() {
     };
     assert_eq!(extents(&ext4, "/high.bin").1, [kept]);
     assert!(debugfs(&ext4, "cat /high.bin") == contents);
-    // Wherever these are kept, the better part of a GiB is not for a test to leave behind.
-    for left in [&path, &ext4, &path.with_extension("source")] {
-        fs::remove_file(left).unwrap();
-    }
 }

@@ -9,7 +9,7 @@ use ntfs_core::{
     AttrType, Content as Stored, Diagnostic, File, Hibernation, LogFileState, ReparseKind, Stream,
     VolumeInformation, VolumeModel,
 };
-use ntfs_ops::{AuditReport, PathIndex};
+use ntfs_ops::{AuditReport, Finding, Issue, PathIndex, Severity};
 
 use crate::geometry::Span;
 use crate::refusal::{EXAMPLES, listed};
@@ -35,6 +35,8 @@ const DIR_BLOCK: usize = BLOCK_SIZE as usize - 12;
 /// The most links that ext4 counts for an inode. Only a directory with a hash tree may have
 /// more, and no directory has one before the conversion is finalized.
 const LINK_MAX: u16 = 65000;
+/// `FILE_ATTRIBUTE_ENCRYPTED`, which EFS sets on what it encrypts.
+const ENCRYPTED: u32 = 0x4000;
 /// The bits of a mode that say what kind of file it is the mode of.
 const S_IFMT: u32 = 0o170_000;
 
@@ -72,7 +74,14 @@ pub(crate) fn state(
     let (backup, damage): (Vec<_>, Vec<_>) = model.diagnostics.iter().partition(backup);
     // Whatever could not be read at all has left a diagnostic that says why.
     let unread = model.bitmap.is_none() || model.volume_info.is_none() || model.logfile.is_none();
-    let corruptions = audit.summary.corruptions.max(damage.len() as u64);
+    // A torn `$LogFile` is the one state that the audit counts as damage. It has a refusal
+    // of its own below, and nothing about it makes the tree any less reliable.
+    let torn = |finding: &&Finding| {
+        finding.severity == Severity::Corruption && matches!(finding.issue, Issue::State)
+    };
+    let torn = audit.findings.iter().filter(torn).count() as u64;
+    let corruptions = audit.summary.corruptions.saturating_sub(torn);
+    let corruptions = corruptions.max(damage.len() as u64);
     if corruptions != 0 || unread {
         let corruptions = corruptions.max(1);
         refusals.push(Refusal::Corrupt { corruptions });
@@ -477,7 +486,9 @@ fn examine<'m>(
         let streams = file.streams.iter();
         streams.filter(|stream| stream.ty == AttrType::DATA)
     };
-    if data().any(|stream| stream.encrypted) {
+    // A directory that EFS has marked has no stream to say so, only the attribute.
+    let marked = |info: ntfs_core::StandardInformation| info.dos_attributes & ENCRYPTED != 0;
+    if data().any(|stream| stream.encrypted) || file.standard_info.is_some_and(marked) {
         block(Blocker::Encrypted);
     }
     let mut compressed = data().filter(|stream| stream.compressed).peekable();

@@ -95,7 +95,9 @@ pub struct PlanOptions {
     /// The most inodes to make beyond those that the files take. Every block of an inode
     /// table is written, so a large volume cannot have one for every 16 KiB that is free, as
     /// a small one does. `None` stops at 262,144 of them, or at a quarter of the inodes that
-    /// the files take if that is more.
+    /// the files take if that is more. This is what to aim for and no hard limit: every
+    /// group gets the same count of inodes, rounded up to the 16 that fill a block of its
+    /// table.
     pub max_extra_inodes: Option<u64>,
     /// The filesystem's UUID. `None` derives one from the volume's serial number, its size
     /// and these options.

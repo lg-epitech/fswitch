@@ -238,6 +238,11 @@ fn uuid(boot: &BootSector, options: &PlanOptions) -> [u8; 16] {
         options.include_system.into(),
         options.map_bad_blocks.into(),
     ]);
+    // What changes the layout changes the filesystem, and no two of them share a UUID.
+    for limit in [options.min_reserve_blocks, options.max_extra_inodes] {
+        hasher.update(&[limit.is_some().into()]);
+        hasher.update(&limit.unwrap_or(0).to_le_bytes());
+    }
     let mut uuid = [0; 16];
     uuid.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     uuid[6] = uuid[6] & 0x0F | 0x80;
@@ -323,7 +328,7 @@ impl<'m> Site<'_, 'm> {
         });
         if pool.overdrawn() || pool.left() < reserve {
             return Err(Refusal::InsufficientSpace {
-                needed_blocks: taken + reserve,
+                needed_blocks: taken.saturating_add(reserve),
                 free_blocks: len(&self.free) + backup,
             });
         }

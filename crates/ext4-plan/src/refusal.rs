@@ -187,8 +187,8 @@ impl fmt::Display for Refusal {
                 f,
                 "not enough free space: a conversion takes {} bytes, reserve included, and {} \
                  are free",
-                needed_blocks * BLOCK_SIZE,
-                free_blocks * BLOCK_SIZE
+                u128::from(*needed_blocks) * u128::from(BLOCK_SIZE),
+                u128::from(*free_blocks) * u128::from(BLOCK_SIZE)
             ),
         }
     }
