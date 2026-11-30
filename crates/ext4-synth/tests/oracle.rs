@@ -17,13 +17,26 @@ use ext4_synth::{Block, BlockSink, synthesize_header, synthesize_staging};
 use ntfs_core::{AttrType, BlockReader, Content, FileReader, MemReader, VolumeModel};
 use ntfs_ops::{PathIndex, audit};
 use testkit::{
-    CLUSTER, attribute_offset, attributes, file_record, first_run, format, fresh, install, mark,
+    CLUSTER, RECORD, attribute_offset, attributes, file_record, first_run, format, fresh, mark,
     mark_bad, named, non_resident, ntfscp, open, pattern, populated, put, record_offset, resident,
-    symlink, tool, write,
+    rewrite, symlink, tool, write,
 };
 
 fn scratch(name: &str) -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+/// Where to keep an image of `size` bytes called `name`: with the others or, if that is on
+/// a filesystem that has no file so large, as ext4 has none past 16 TiB, wherever the system
+/// keeps temporary files.
+fn roomy(name: &str, size: u64) -> PathBuf {
+    let holds = |path: &PathBuf| {
+        let file = File::create(path);
+        file.and_then(|file| file.set_len(size)).is_ok()
+    };
+    let places = [scratch(name), std::env::temp_dir().join(name)];
+    let place = places.into_iter().find(holds);
+    place.unwrap_or_else(|| panic!("no filesystem here holds a file of {size} bytes"))
 }
 
 /// An image file that records which blocks were written to it.
@@ -35,7 +48,17 @@ struct ImageSink {
 impl BlockSink for ImageSink {
     fn write_block(&mut self, block: u64, data: &Block) -> io::Result<()> {
         self.written.push(block);
-        self.image.write_all_at(data, block * BLOCK_SIZE)
+        let offset = block * BLOCK_SIZE;
+        // Zeroes are not written where the image reads as zeroes anyway. A volume of many
+        // TiB is a file with holes, and staging is not to fill them.
+        if *data == [0; 4096] {
+            let mut there = [0; 4096];
+            self.image.read_exact_at(&mut there, offset)?;
+            if there == *data {
+                return Ok(());
+            }
+        }
+        self.image.write_all_at(data, offset)
     }
 }
 
@@ -63,15 +86,21 @@ fn allocated(model: &VolumeModel) -> Vec<Range<u64>> {
     allocated
 }
 
-/// Carries `plan` out on a copy of the NTFS volume at `ntfs`, which `model` is of, and
-/// returns where the copy is.
+/// The first of `taken` that `blocks` overlap, if they overlap any.
+fn overlap<'a>(taken: &'a [Range<u64>], blocks: &Range<u64>) -> Option<&'a Range<u64>> {
+    let overlaps = |taken: &&Range<u64>| taken.start < blocks.end && blocks.start < taken.end;
+    taken.iter().find(overlaps)
+}
+
+/// Stages `plan` into a copy of the NTFS volume at `ntfs`, which `model` is of, and returns
+/// the copy, which is in a file of its own next to the volume.
 ///
-/// Staging must write nothing that NTFS has allocated. Once the header is on, every tool must
-/// find ext4 there and nothing but, without a fault, and with every block that NTFS had
-/// allocated still allocated.
-fn convert(ntfs: &Path, model: &VolumeModel, plan: &Ext4Plan<'_>) -> PathBuf {
+/// Staging must write nothing that NTFS has allocated, and nothing twice.
+fn stage(ntfs: &Path, model: &VolumeModel, plan: &Ext4Plan<'_>) -> File {
+    // A copy that has the holes of the original, which may be far larger than what holds it.
     let ext4 = ntfs.with_extension("ext4.img");
-    fs::copy(ntfs, &ext4).unwrap();
+    let paths = [ntfs, &ext4].map(|path| path.to_str().unwrap());
+    tool("cp", &["--sparse=always", paths[0], paths[1]]);
     let image = File::options().read(true).write(true).open(&ext4).unwrap();
     let written = Vec::new();
     let mut sink = ImageSink { image, written };
@@ -79,15 +108,11 @@ fn convert(ntfs: &Path, model: &VolumeModel, plan: &Ext4Plan<'_>) -> PathBuf {
     synthesize_staging(plan, &volume, &mut sink).unwrap();
 
     let taken = allocated(model);
-    let ntfs_has = |blocks: Range<u64>| {
-        let overlaps = |taken: &&Range<u64>| taken.start < blocks.end && blocks.start < taken.end;
-        taken.iter().find(overlaps)
-    };
     let header = plan.geometry.header_blocks();
     for &block in &sink.written {
         assert!(block >= header, "staging wrote block {block} of the header");
         assert_eq!(
-            ntfs_has(block..block + 1),
+            overlap(&taken, &(block..block + 1)),
             None,
             "staging wrote block {block}"
         );
@@ -98,27 +123,26 @@ fn convert(ntfs: &Path, model: &VolumeModel, plan: &Ext4Plan<'_>) -> PathBuf {
     assert_eq!(twice, None, "staging wrote a block twice");
     let staged = sink.written.len() as u64 * BLOCK_SIZE;
     assert_eq!(staged, plan.budget.bytes_staged);
-    let read = |image: &File, blocks: &Range<u64>| {
-        let mut bytes = vec![0; ((blocks.end - blocks.start) * BLOCK_SIZE) as usize];
-        let offset = blocks.start * BLOCK_SIZE;
-        image.read_exact_at(&mut bytes, offset).unwrap();
-        bytes
-    };
-    let source = File::open(ntfs).unwrap();
-    for blocks in &taken {
-        let same = read(&source, blocks) == read(&sink.image, blocks);
-        assert!(same, "staging changed blocks {blocks:?}");
-    }
+    sink.image
+}
 
-    // The commit: the header over the start of the volume, and the backup boot sector gone.
+/// Gives the staged copy `image` of the NTFS volume at `ntfs` its ext4 header, and returns
+/// where the copy is.
+///
+/// With the header on, every tool must find ext4 there and nothing but, without a fault, and
+/// with every block that NTFS had allocated still allocated.
+fn commit(ntfs: &Path, image: File, model: &VolumeModel, plan: &Ext4Plan<'_>) -> PathBuf {
+    // The header goes over the start of the volume, and the backup boot sector goes.
     for (block, data) in (0..).zip(synthesize_header(plan)) {
-        sink.image.write_all_at(&data, block * BLOCK_SIZE).unwrap();
+        image.write_all_at(&data, block * BLOCK_SIZE).unwrap();
     }
     let sector = vec![0; plan.geometry.sector_size as usize];
     let offset = plan.geometry.backup_vbr_offset;
-    sink.image.write_all_at(&sector, offset).unwrap();
-    drop(sink);
+    image.write_all_at(&sector, offset).unwrap();
+    drop(image);
 
+    let ext4 = ntfs.with_extension("ext4.img");
+    let taken = allocated(model);
     let path = ext4.to_str().unwrap();
     let check = Command::new("e2fsck").args(["-fn", path]).output().unwrap();
     let report = String::from_utf8_lossy(&check.stdout);
@@ -137,12 +161,34 @@ fn convert(ntfs: &Path, model: &VolumeModel, plan: &Ext4Plan<'_>) -> PathBuf {
     for range in free.filter(|range| !range.is_empty()) {
         let (start, end) = range.split_once('-').unwrap_or((range, range));
         let (start, end): (u64, u64) = (start.parse().unwrap(), end.parse().unwrap());
-        assert_eq!(ntfs_has(start..end + 1), None, "ext4 has {range} free");
+        assert_eq!(
+            overlap(&taken, &(start..end + 1)),
+            None,
+            "ext4 has {range} free"
+        );
         free_blocks += end - start + 1;
     }
     let left = plan.budget.bytes_free_after_staging;
     assert_eq!(free_blocks * BLOCK_SIZE, left);
     ext4
+}
+
+/// Carries `plan` out on a copy of the NTFS volume at `ntfs`, which `model` is of, and
+/// returns where the copy is. Staging must have left everything that NTFS reads as it was.
+fn convert(ntfs: &Path, model: &VolumeModel, plan: &Ext4Plan<'_>) -> PathBuf {
+    let image = stage(ntfs, model, plan);
+    let read = |image: &File, blocks: &Range<u64>| {
+        let mut bytes = vec![0; ((blocks.end - blocks.start) * BLOCK_SIZE) as usize];
+        let offset = blocks.start * BLOCK_SIZE;
+        image.read_exact_at(&mut bytes, offset).unwrap();
+        bytes
+    };
+    let source = File::open(ntfs).unwrap();
+    for blocks in &allocated(model) {
+        let same = read(&source, blocks) == read(&image, blocks);
+        assert!(same, "staging changed blocks {blocks:?}");
+    }
+    commit(ntfs, image, model, plan)
 }
 
 /// Runs one request of `debugfs` on `image` and returns what it prints, which is nothing but
@@ -238,21 +284,6 @@ fn runs(model: &VolumeModel, name: &str) -> Vec<Mapped> {
         })
     });
     joined(mapped)
-}
-
-/// Rewrites the record of the file called `name` with its attributes as `change` leaves them.
-fn rewrite(
-    volume: &mut MemReader,
-    model: &VolumeModel,
-    name: &str,
-    change: impl FnOnce(&mut Vec<Vec<u8>>),
-) {
-    let file = named(model, name);
-    let mut attributes = attributes(volume, record_offset(model, file.record));
-    change(&mut attributes);
-    let mut record = file_record(file.record, 0, &attributes);
-    put(&mut record, 16, file.sequence.to_le_bytes());
-    install(volume, model, &record);
 }
 
 /// Gives the unnamed attribute of type `ty` of the file called `name` the clusters `runs`, in
@@ -412,7 +443,10 @@ fn every_kind_of_file_arrives_as_ntfs_had_it() {
         absolute.starts_with("junctions and absolute symlinks") && absolute.ends_with(": 1"),
         "{absolute}"
     );
-    assert_eq!(dropped, "alternate data streams that are left out: 1");
+    assert_eq!(
+        dropped,
+        "alternate data streams that are left out: 1: /big.bin:tag"
+    );
     let ext4 = convert(&image, &model, &plan);
 
     // Every file reads as it did, zeroes included.
@@ -763,17 +797,22 @@ fn fragmented_volume_gets_smaller_inode_tables_and_deeper_trees() {
     let image = scratch("oracle-fragmented.img");
     fresh(&image);
     ntfscp(&image, "frag.bin", None, b"");
+    let pads: Vec<_> = (0..11).map(|pad| format!("pad{pad}")).collect();
+    for pad in &pads {
+        ntfscp(&image, pad, None, b"");
+    }
     let mut volume = MemReader(fs::read(&image).unwrap());
     let model = open(&volume);
     let roomy = planned(&model, &volume, &PlanOptions::default()).unwrap();
 
     // Every other cluster of the first 3,000 that are free is taken: by a file of a hundred
-    // runs, then by nothing at all. Past them, no more than eight in a row stay free.
+    // runs, then by files that hold nothing in theirs, which leaves them to the anchor. Past
+    // them, no more than eight in a row stay free.
     let free = model.bitmap.as_ref().unwrap().free_extents().flatten();
     let free: Vec<u64> = free.collect();
     let (scattered, rest) = free.split_at(3_000);
     let scattered: Vec<u64> = scattered.iter().copied().step_by(2).collect();
-    let (file, leaked) = scattered.split_at(100);
+    let (file, padded) = scattered.split_at(100);
     let contents = pattern(1, 100 * CLUSTER);
     for (&lcn, cluster) in file.iter().zip(contents.chunks(CLUSTER)) {
         write(&mut volume, lcn as usize * CLUSTER, cluster);
@@ -787,8 +826,12 @@ fn fragmented_volume_gets_smaller_inode_tables_and_deeper_trees() {
         &runs_of_one,
         (size, size),
     );
-    for &lcn in leaked.iter().chain(rest.iter().step_by(9)) {
-        mark(&mut volume, &model, lcn..lcn + 1, true);
+    // A record holds no more than some 150 runs of one cluster.
+    let padded = padded.iter().chain(rest.iter().step_by(9));
+    let padded: Vec<_> = padded.map(|&lcn| (Some(lcn), 1)).collect();
+    let shares = padded.chunks(padded.len().div_ceil(pads.len()));
+    for (pad, share) in pads.iter().zip(shares) {
+        remap(&mut volume, &model, (pad, 0x80), share, (0, 0));
     }
     fs::write(&image, &volume.0).unwrap();
 
@@ -838,7 +881,8 @@ fn bad_clusters_are_refused_or_left_to_the_bad_blocks_inode() {
         refused,
         [Refusal::BadClusters {
             clusters: 1,
-            under_header: false
+            under_header: false,
+            past_bad_blocks_inode: false
         }]
     );
     let options = PlanOptions {
@@ -918,18 +962,42 @@ fn inodes_go_on_in_the_next_group_and_names_in_the_next_block() {
     for name in &names {
         ntfscp(&image, name, None, b"");
     }
+    ntfscp(&image, "pagefile.sys", None, b"");
     let mut volume = MemReader(fs::read(&image).unwrap());
     let model = open(&volume);
-    // With no more than two free clusters in a row, an inode table is two blocks at most:
-    // 32 inodes to a group, for the 54 that are needed.
-    let free = model.bitmap.as_ref().unwrap().free_extents().flatten();
-    for lcn in free.step_by(3).collect::<Vec<_>>() {
-        mark(&mut volume, &model, lcn..lcn + 1, true);
+    // The page file, which is not carried over, takes all that is free but sixty runs of
+    // three clusters. With no more in a row, an inode table is two blocks at most: 32 inodes
+    // to a group, for the 54 that are needed.
+    let free: Vec<_> = model.bitmap.as_ref().unwrap().free_extents().collect();
+    let roomiest = free
+        .iter()
+        .max_by_key(|free| free.end - free.start)
+        .unwrap();
+    let mut paged = Vec::new();
+    for free in &free {
+        let gaps = if free == roomiest { 60 } else { 0 };
+        let pairs = (0..gaps).map(|gap| (Some(free.start + 5 * gap + 3), 2));
+        paged.extend(pairs);
+        let start = free.start + 5 * gaps;
+        paged.push((Some(start), free.end - start));
     }
+    let size = paged.iter().map(|run| run.1).sum::<u64>() * CLUSTER as u64;
+    remap(
+        &mut volume,
+        &model,
+        ("pagefile.sys", 0x80),
+        &paged,
+        (size, size),
+    );
     fs::write(&image, &volume.0).unwrap();
 
     let model = open(&volume);
-    let plan = planned(&model, &volume, &PlanOptions::default()).unwrap();
+    // No part of what is left need stay free.
+    let options = PlanOptions {
+        min_reserve_blocks: Some(0),
+        ..PlanOptions::default()
+    };
+    let plan = planned(&model, &volume, &options).unwrap();
     assert_eq!(
         (plan.geometry.inodes_per_group, plan.inodes_used()),
         (32, 54)
@@ -951,4 +1019,66 @@ fn inodes_go_on_in_the_next_group_and_names_in_the_next_block() {
     let expected = expected.chain(names.iter().map(String::as_str));
     assert_eq!(listed.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
     assert!(stat(&ext4, "/").contains("Size: 12288\n"));
+}
+
+#[test]
+fn volume_past_16_tib_keeps_a_file_past_32_bits_of_block_number() {
+    // Clusters of 16 blocks each, on 17 TiB that are all but empty.
+    const WIDE: u64 = 16 * CLUSTER as u64;
+    const SIZE: u64 = 17 << 40;
+    let path = roomy("oracle-huge.img", SIZE);
+    format(&path, SIZE, WIDE as usize, false);
+    ntfscp(&path, "high.bin", None, b"");
+    let volume = FileReader::open(&path).unwrap();
+    let model = open(&volume);
+    let image = File::options().read(true).write(true).open(&path).unwrap();
+
+    // The file is given three clusters a million blocks past block 2^32: in its record, and
+    // in $Bitmap, which lies in one run and has their bits at the start of a byte.
+    let contents = pattern(1, 2 * WIDE as usize + 1000);
+    let high = (1u64 << 28) + 65_536;
+    let free = |lcn| !model.bitmap.as_ref().unwrap().is_allocated(lcn);
+    assert!((high..high + 3).all(free));
+    let offset = high * WIDE;
+    image.write_all_at(&contents, offset).unwrap();
+    let file = named(&model, "high.bin");
+    let at = record_offset(&model, file.record) as u64;
+    let mut record = MemReader(vec![0; RECORD]);
+    image.read_exact_at(&mut record.0, at).unwrap();
+    let mut attributes = attributes(&record, 0);
+    let size = contents.len() as u64;
+    let mut data = non_resident(0x80, &[(Some(high), 3)], size, size);
+    put(&mut data, 40, (3 * WIDE).to_le_bytes());
+    *attributes.last_mut().unwrap() = data;
+    let mut record = file_record(file.record, 0, &attributes);
+    put(&mut record, 16, file.sequence.to_le_bytes());
+    image.write_all_at(&record, at).unwrap();
+    let bits = first_run(&model, 6, AttrType::DATA, "").start * WIDE + high / 8;
+    image.write_all_at(&[0b111], bits).unwrap();
+
+    let model = open(&volume);
+    let plan = planned(&model, &volume, &PlanOptions::default()).unwrap();
+    let total = plan.geometry.total_blocks;
+    assert_eq!((total, plan.geometry.groups), (SIZE / 4096 - 1, 139_264));
+    // A hundred MiB of NTFS's, most of them $LogFile, are not read back: that staging wrote
+    // to none of them is taken from what the image was asked to write.
+    let ext4 = commit(&path, stage(&path, &model, &plan), &model, &plan);
+
+    let summary = tool("dumpe2fs", &["-h", ext4.to_str().unwrap()]);
+    let summary = String::from_utf8(summary).unwrap();
+    let blocks = format!("Block count:              {total}\n");
+    assert!(summary.contains(&blocks), "{summary}");
+    // The file is where it was, and reads as it did.
+    let kept = Mapped {
+        logical: 0,
+        physical: 16 * high,
+        len: 33,
+        unwritten: false,
+    };
+    assert_eq!(extents(&ext4, "/high.bin").1, [kept]);
+    assert!(debugfs(&ext4, "cat /high.bin") == contents);
+    // Wherever these are kept, the better part of a GiB is not for a test to leave behind.
+    for left in [&path, &ext4, &path.with_extension("source")] {
+        fs::remove_file(left).unwrap();
+    }
 }

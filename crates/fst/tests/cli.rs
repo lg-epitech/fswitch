@@ -4,13 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use ntfs_core::AttrType;
+use ntfs_core::{AttrType, MemReader};
 use serde_json::Value;
 use testkit::{
     CLUSTER, LABEL, RECORD, ROOT, attribute_offset, cloud, directory_record, file_name,
     file_record, file_ref, first_run, fresh, install, mark, mark_bad, mkntfs, named, non_resident,
-    ntfscp, open, pattern, populated, record_offset, small_file, standard_information,
-    stream_offset, write,
+    ntfscp, open, pattern, populated, record_offset, resident, rewrite, small_file,
+    standard_information, stream_offset, write,
 };
 
 const OK: i32 = 0;
@@ -357,7 +357,7 @@ fn plans_a_conversion_and_says_what_it_costs() {
     assert_eq!(budget["bytes_relocated"], 3 * 4096);
     assert_eq!(
         budget["warnings"][0],
-        "alternate data streams that are left out: 1"
+        "alternate data streams that are left out: 1: /big.bin:tag"
     );
     let owned = [
         "--to", "ext4", "--uid", "1000", "--gid", "1000", "--umask", "077",
@@ -432,17 +432,48 @@ fn refuses_to_plan_for_what_a_conversion_cannot_carry_over() {
     assert_eq!(plan(&image, &[]), refused(&["zone_identifier"]));
     assert_eq!(plan(&image, &["--drop-zone-identifier"]), eligible);
 
-    // Clusters that $Bitmap has allocated to nothing are not free to use either: a hundred
-    // that are do not hold a filesystem and the reserve that it must leave.
+    // A hundred clusters that a file leaves free do not hold a filesystem and the reserve
+    // that it must leave.
     let image = scenario("full");
+    let model = open(&fresh(&image));
+    let bitmap = model.bitmap.as_ref().unwrap();
+    let free = (bitmap.clusters() - bitmap.allocated()) as usize;
+    ntfscp(
+        &image,
+        "fill.bin",
+        None,
+        &pattern(1, (free - 100) * CLUSTER),
+    );
+    assert_eq!(plan(&image, &[]), refused(&["insufficient_space"]));
+
+    // Clusters that $Bitmap has allocated to nothing are no damage, and yet a volume that
+    // is not what its metadata says.
+    let image = scenario("leaked");
     let mut volume = fresh(&image);
     let model = open(&volume);
-    let free = model.bitmap.as_ref().unwrap().free_extents().flatten();
-    for lcn in free.skip(100).collect::<Vec<_>>() {
-        mark(&mut volume, &model, lcn..lcn + 1, true);
-    }
+    let free = model.bitmap.as_ref().unwrap().free_extents().last();
+    let leaked = free.unwrap().start;
+    mark(&mut volume, &model, leaked..leaked + 3, true);
     fs::write(&image, &volume.0).unwrap();
-    assert_eq!(plan(&image, &[]), refused(&["insufficient_space"]));
+    assert_eq!(plan(&image, &[]), refused(&["leaked_clusters"]));
+
+    // The root directory is held to what every other is, and the name that the conversion
+    // needs in it is taken here too.
+    let image = scenario("root");
+    mkntfs(&image, CLUSTER, false);
+    ntfscp(&image, ".fst", None, b"");
+    let mut volume = MemReader(fs::read(&image).unwrap());
+    let model = open(&volume);
+    rewrite(&mut volume, &model, ".", |attributes| {
+        let ty = |attribute: &Vec<u8>| u32::from_le_bytes(attribute[..4].try_into().unwrap());
+        let behind = attributes.iter().position(|attribute| ty(attribute) > 0x80);
+        let stream = resident(0x80, "tag", b"of the root's own");
+        attributes.insert(behind.unwrap(), stream);
+    });
+    fs::write(&image, &volume.0).unwrap();
+    let both = refused(&["reserved_name", "alternate_stream"]);
+    assert_eq!(plan(&image, &[]), both);
+    assert_eq!(plan(&image, &["--drop-ads"]), refused(&["reserved_name"]));
 
     let image = scenario("bad");
     let mut volume = fresh(&image);

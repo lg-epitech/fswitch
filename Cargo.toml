@@ -27,6 +27,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.100"
 thiserror = "2"
 
+# Checksums over every block group of a volume of many TiB, as the tests have one, take
+# the better part of a minute unoptimized.
+[profile.dev.package.ext4-synth]
+opt-level = 2
+
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"

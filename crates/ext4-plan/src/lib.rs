@@ -92,6 +92,11 @@ pub struct PlanOptions {
     /// Blocks that must stay free once everything is staged. `None` asks for a quarter of
     /// what is staged, and no less than an eighth of the volume or 64 MiB, whichever is less.
     pub min_reserve_blocks: Option<u64>,
+    /// The most inodes to make beyond those that the files take. Every block of an inode
+    /// table is written, so a large volume cannot have one for every 16 KiB that is free, as
+    /// a small one does. `None` stops at 262,144 of them, or at a quarter of the inodes that
+    /// the files take if that is more.
+    pub max_extra_inodes: Option<u64>,
     /// The filesystem's UUID. `None` derives one from the volume's serial number, its size
     /// and these options.
     pub uuid: Option<[u8; 16]>,
@@ -108,6 +113,7 @@ impl Default for PlanOptions {
             include_system: false,
             map_bad_blocks: false,
             min_reserve_blocks: None,
+            max_extra_inodes: None,
             uuid: None,
         }
     }

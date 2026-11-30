@@ -102,7 +102,7 @@ fs-tools/
 | `fst audit <dev> [--json]` | Full structural check in one sequential `$MFT` pass + sorted-interval sweep (memory $O(\text{extents})$, independent of volume TB): detects USA fixup mismatches, `$MFTMirr` divergence, `$Bitmap` vs runlist leaks/unmarked allocations, cross-linked clusters (naming all claiming files), `$I30` vs parent-ref orphans/cycles, `$BadClus` mapped to exact filenames, and conversion blockers. |
 | `fst find <dev> [filters]` / `fst du` / `fst inspect <dev> <path\|#mft>` | Unmounted MFT query engine (glob, size, mtime, extension; instant directory size tree; raw MFT record + attribute + runlist + physical byte-offset dump). Reconstructs paths directly from `$FILE_NAME` parent refs — works even when `$I30` directory B+ trees are damaged. |
 | `fst salvage <dev> --out <dir> [--skip-bad-sectors]` | Tolerant read-only extraction. Falls back to `$MFTMirr` for records `0..3`, recovers orphans to `lost+found/`, decodes LZNT1, respects sparse holes and VDL zero-tails, **sorts extraction by physical LCN** for sequential HDD/failing-drive reads, and logs exact unreadable byte ranges rather than silently substituting zeroes. |
-| `fst plan <dev> [--json]` | Runs the full `ext4-plan` solver without writing a byte. Reports exact eligibility/refusals, bytes staged, payload bytes relocated, source-owned bytes overwritten at commit, anchor overhead, and free-space margin. |
+| `fst migrate plan <dev> [--json]` | Runs the full `ext4-plan` solver without writing a byte. Reports exact eligibility/refusals, bytes staged, payload bytes relocated, source-owned bytes overwritten at commit, anchor overhead, and free-space margin. |
 
 ### Benchmark Discipline (`M0` Gate)
 
@@ -152,7 +152,7 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 | **Explicitly disabled** | `^resize_inode`, `^meta_bg`, `^sparse_super`, `^inline_data`, `^casefold`, `^bigalloc`, `^orphan_file`, `^has_journal` *(added at `finalize`)* |
 | **Block size** | **4 KiB** (multi-block NTFS clusters 8–64 KiB map cleanly to 2–16 contiguous 4 KiB blocks) |
 | **Backup superblock** | Single `sparse_super2` backup in the first block group whose `[sb + GDT]` span is 100% NTFS-free (0 extra commit collisions; 0 backups + warning only if none exists). Verified in M1 spike against `e2fsck`. |
-| **Inode tables** | Fully zeroed (never rely on lazy init over stale NTFS free-space bytes). Planner reduces `inodes_per_group` if needed to fit contiguous runs into fragmented NTFS free gaps, or refuses cleanly if impossible. |
+| **Inode tables** | Fully zeroed (never rely on lazy init over stale NTFS free-space bytes). Planner reduces `inodes_per_group` if needed to fit contiguous runs into fragmented NTFS free gaps, or refuses cleanly if impossible. Spare inodes are one per 16 KiB of free space, capped at `max(262,144, needed / 4)` (`PlanOptions::max_extra_inodes` overrides) so that a multi-TiB volume does not zero hundreds of GiB of tables. |
 
 ### 5.3 NTFS → EXT4 Feature Mapping
 
@@ -161,6 +161,7 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 | Non-resident uncompressed runs | 1:1 physical `ext4_extent` (runs `> 32,768` blocks split cleanly) |
 | Sparse runs (`LCN = -1`) | Ext4 sparse holes (omitted extents) |
 | Bytes beyond `ValidDataLength` (VDL) | **`EXT4_EXTENT_UNWRITTEN`** extents (reads as zero without exposing stale NTFS bytes); partial VDL boundary block copied to $F_{\text{ext4}}$ with zeroed tail |
+| Partial last block of a fully initialized file (`initialized_size == data_size`) | Mapped in place, zero-copy: copying it would cost one staged block per file. **Caveat:** the bytes of that block past EOF keep whatever the NTFS cluster held. `read(2)` never returns them, though an `mmap` of the file's last page can show them, until `fst migrate finalize` (M3) zeroes them in place, once rollback is given up and NTFS-owned blocks may be written. |
 | Resident `$DATA` (≤ ~700 B) | Materialized into standard 4 KiB block in $F_{\text{ext4}}$ (no `inline_data`) |
 | Colliding data in $H$ | Copied to $F_{\text{ext4}}$; ext4 extent points to copy, NTFS original stays untouched |
 | Multiple `$FILE_NAME` attrs | Hard links (`i_links_count`); `FILE_NAME_DOS` (`0x02`) 8.3 aliases dropped |
@@ -173,18 +174,21 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 
 ### 5.4 Strict Preflight & Refusal Policy (`v1`)
 
-`fst plan` and `fst convert` **hard-refuse** (exit code `3`, actionable diagnostic, zero writes) on any unproven condition:
+`fst migrate plan` and `fst convert` **hard-refuse** (exit code `3`, actionable diagnostic, zero writes) on any unproven condition:
 
 - Device mounted anywhere or unable to acquire `O_RDWR | O_EXCL` (checked via `/proc/self/mountinfo` + exclusive open).
 - Dirty `$Volume` flag, unclean/unreplayed `$LogFile` restart area (`RSTR`), or scheduled `chkdsk` *(remedy: clean mount/unmount on `ntfs3` or Windows `chkdsk`; `$LogFile` replay in Rust is a non-goal)*.
 - Active hibernation or Windows Fast Startup (`hiberfil.sys` carrying active `HIBR`/`WAKE` signature).
 - BitLocker (`-FVE-FS-`), Windows dynamic disks / Storage Spaces, or Windows boot/recovery partitions.
-- Any structural corruption: cross-linked clusters, `$Bitmap` vs runlist disagreements, bad USA fixups in active records, parent loops, `$MFTMirr` mismatch *(direct user to `fst salvage`)*.
+- Any structural corruption: cross-linked clusters, `$Bitmap` vs runlist disagreements (clusters that `$Bitmap` has allocated to nothing included), bad USA fixups in active records, parent loops, `$MFTMirr` mismatch *(direct user to `fst salvage`)*.
+- Volumes past ~256 TiB, whose group descriptors no longer fit the first block group without `meta_bg`.
+- Bad clusters under $H$, or at block `2^32 - 1` and beyond (the 32-bit bad-blocks list of e2fsprogs), even with `--map-bad-blocks`.
+- More than 65,000 links to one inode: a file with as many names, or a directory with over 64,998 subdirectories (linear directories have no `dir_nlink` escape before `finalize`).
 - Cluster size `< 4 KiB` or non-multiple of `4 KiB` *(relocation fallback deferred)*.
 - EFS-encrypted files, Windows dedup reparse points, cloud placeholders (`IO_REPARSE_TAG_CLOUD*`), or unknown reparse tags.
 - LZNT1 or WOF/CompactOS compressed files in v1 *(reported with uncompressed byte count; LZNT1 inline decompression in v1.1, WOF in v2)*.
 - Filenames expanding to `> 255` UTF-8 bytes, containing `/` or `\0`, or unpaired UTF-16 surrogates *(refuse with list; optional `--name-policy=escape`)*.
-- Insufficient free space: require `metadata + relocated + resident + undo + max(64 MiB, 0.25 × staging_need)`.
+- Insufficient free space: require `metadata + relocated + resident + undo + reserve`, where `reserve = max(0.25 × staging_need, min(64 MiB, total / 8))`: the 64 MiB floor shrinks to an eighth of a volume smaller than 512 MiB.
 
 ### 5.5 Verification Gate (Mandatory Before Any NTFS-Owned Byte Is Touched)
 
@@ -216,12 +220,12 @@ PREFLIGHT (RO) ─▶ PLANNED (fingerprint) ─▶ STAGED (NTFS_free \ H only, f
       ─▶ FINALIZED (chattr -i, unlink /.fst/ntfs-anchor, tune2fs -O has_journal, opt e2fsck -fD)
 ```
 
-- **Dual Undo Storage (Mandatory):** Before `GDT_WRITTEN`, the CRC32C-verified undo/redo record (full aligned before- and after-images of $H$, verified backup VBR location & bytes, partition-type entry, and volume UUID) is persisted to **both** an external host file (`/var/lib/fst/<ntfs-serial>/undo.bin`; same-device-only refused without `--i-understand`) **and** a magic-tagged `FST_UNDO_V1` on-disk block next to the backup group.
+- **Dual Undo Storage (Mandatory):** Before `GDT_WRITTEN`, the CRC32C-verified undo/redo record (full aligned before- and after-images of $H$, verified backup VBR location & bytes, partition-type entry, and volume UUID) is persisted to **both** an external host file (`/var/lib/fst/<ntfs-serial>/undo.bin`; same-device-only refused without `--i-understand`) **and** a magic-tagged `FST_UNDO_V1` on-disk copy in the blocks of the immutable file `/.fst/undo`, which the plan reserves in NTFS free space and staging fills with zeroes (`2 + 2 × |H|` blocks: the record's header, the boot sector, and both images of $H$).
 - **Crash Recovery (`fst recover <dev>`):** Never relies on `blkid` (guards against torn 4 KiB writes on 512e disks). Inspects the undo record and Block 0's ext4 UUID:
   - Crash before `GDT_WRITTEN` → clean abort, NTFS untouched.
   - Crash during `GDT_WRITTEN` / Block 0 / backup VBR wipe → deterministically **rolls back** to bit-exact NTFS or **rolls forward** to verified ext4.
 - **O(1) Dual-Index Rollback (`fst rollback <dev>`):** While in `COMMITTED / DIP`, verifies that `/.fst/ntfs-anchor` extents are untouched and every migrated inode still holds `EXT4_IMMUTABLE_FL` with `ctime <= commit_ts` and unchanged extents. If intact, restores $H$, the backup VBR, and the partition type from the undo record in milliseconds — returning the **bit-exact pre-commit NTFS volume**. If any seal was broken (e.g., manual `chattr -i` + write), refuses rather than corrupting NTFS. *(Any new files created during probation are discarded on rollback.)*
-- **Finalization (`fst finalize <dev>`):** Removes `EXT4_IMMUTABLE_FL`, unlinks `/.fst/ntfs-anchor` (reclaiming `$MFT` + anchor space), runs `tune2fs -O has_journal` (and optional `e2fsck -fD` for HTree directories), and prints the recommended `/etc/fstab` line. From this point forward, the volume is a standard journaled Linux ext4 partition with no return to NTFS.
+- **Finalization (`fst migrate finalize <dev>`):** Removes `EXT4_IMMUTABLE_FL`, zeroes in place the bytes past EOF in the last block of every file that was mapped zero-copy (§5.3), unlinks `/.fst/ntfs-anchor` (reclaiming `$MFT` + anchor space), runs `tune2fs -O has_journal` (and optional `e2fsck -fD` for HTree directories), and prints the recommended `/etc/fstab` line. From this point forward, the volume is a standard journaled Linux ext4 partition with no return to NTFS.
 
 ---
 
@@ -233,7 +237,7 @@ Instead, `fst` delivers **zero bulk data movement with a seconds-scale cutover**
 
 | Phase | Availability | Typical Duration (1 TiB NVMe / HDD) |
 |---|---|---|
-| `fst audit` / `fst plan` (advisory) | NTFS can stay mounted R/O (or R/W advisory) | Seconds (metadata-only scan) |
+| `fst audit` / `fst migrate plan` (advisory) | NTFS can stay mounted R/O (or R/W advisory) | Seconds (metadata-only scan) |
 | `STAGED` + `VERIFIED` | Volume unmounted (`O_EXCL`); optional R/O `dm-linear` alias in v1.1 | Seconds to ~2 min (`e2fsck` + FIEMAP + moved-file hashes; `--verify=full` scales with disk read speed) |
 | `COMMITTED` (destructive switch) | Exclusive unmount | **Milliseconds** (~0.5–2 MiB header + backup VBR write) |
 | `DIP` Probation | Mount ext4 R/O (or R/W for new files; existing files kernel-immutable `+i`) | User-chosen verification window |
@@ -257,7 +261,7 @@ Instead, `fst` delivers **zero bulk data movement with a seconds-scale cutover**
 | Milestone | Deliverable | Est. Size | Exit Gate |
 |---|---|---:|---|
 | **M0 — Native NTFS Suite** | `ntfs-core` + `ntfs-ops` + `fst` (`info`, `audit`, `find`, `du`, `inspect`, `salvage`). 100% read-only. | ~3–4k LOC | Differential suite + corruption fixtures + cold-cache MFT benchmarks. |
-| **M1 — Ext4 Planner & Pure-Rust Synthesizer** | `ext4-plan` + `ext4-synth` + `fst plan`. Image-file + overlay synthesis & verification. | ~2.5–3k LOC | Fragmented & multi-TiB sparse image CI passing `e2fsck -fn`, kernel mount, FIEMAP, `dumpe2fs` Invariant P. |
+| **M1 — Ext4 Planner & Pure-Rust Synthesizer** | `ext4-plan` + `ext4-synth` + `fst migrate plan`. Image-file + overlay synthesis & verification. | ~2.5–3k LOC | Fragmented & multi-TiB sparse image CI passing `e2fsck -fn`, kernel mount, FIEMAP, `dumpe2fs` Invariant P. |
 | **M2 — Device Staging & Preview Gate** | `fs-migrate` (`O_EXCL`, write-guard, R/O `dm-linear` preview, `blkid`/`wipefs`, BLAKE3 gate). | ~1.5k LOC | Loopback device end-to-end verification with zero source overwrites. |
 | **M3 — Commit, DIP Rollback & Finalize (`v1.0`)** | Ordered 5-step commit, dual undo record, `recover`, `rollback`, `finalize`. | ~1.5k LOC | Full `dm-log-writes` power-loss prefix replay suite passing 100%. |
 | **v1.1** | Inline LZNT1 decompression, ADS → `user.ntfs.ads.*` xattrs, R/O `dm-linear` read availability during staging. | ~1k LOC | Regression suite on compressed/ADS Windows images. |

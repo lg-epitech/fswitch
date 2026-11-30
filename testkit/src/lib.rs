@@ -372,6 +372,26 @@ pub fn attributes(volume: &MemReader, record: usize) -> Vec<Vec<u8>> {
     attributes
 }
 
+/// Rewrites the record of the file called `name` with its attributes as `change` leaves them.
+pub fn rewrite(
+    volume: &mut MemReader,
+    model: &VolumeModel,
+    name: &str,
+    change: impl FnOnce(&mut Vec<Vec<u8>>),
+) {
+    let file = named(model, name);
+    let at = record_offset(model, file.record);
+    let mut attributes = attributes(volume, at);
+    change(&mut attributes);
+    let mut record = file_record(file.record, 0, &attributes);
+    // The sequence number, the count of names and the flags stay what they were. None of
+    // them lies where the fixups do.
+    for kept in [16..20, 22..24] {
+        record[kept.clone()].copy_from_slice(&volume.0[at..][kept]);
+    }
+    install(volume, model, &record);
+}
+
 /// Has `$Bitmap` say that `clusters` are allocated, or free.
 pub fn mark(volume: &mut MemReader, model: &VolumeModel, clusters: Range<u64>, allocated: bool) {
     let bitmap = stream_offset(model, 6, AttrType::DATA, "");

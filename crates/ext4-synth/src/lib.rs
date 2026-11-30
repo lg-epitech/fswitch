@@ -45,6 +45,10 @@ fn put<const N: usize>(buf: &mut [u8], at: usize, value: [u8; N]) {
 
 /// Sets the bits of `range` in a bitmap, whose first bit is the lowest of its first byte.
 fn set_bits(bitmap: &mut [u8], range: Range<usize>) {
+    // No byte holds a bit of an empty range, wherever in one it starts.
+    if range.is_empty() {
+        return;
+    }
     let bytes = range.start / 8..range.end.div_ceil(8);
     for (index, byte) in bytes.clone().zip(&mut bitmap[bytes]) {
         let (start, end) = (range.start.max(index * 8), range.end.min(index * 8 + 8));
@@ -187,7 +191,11 @@ pub fn synthesize_staging(
     if let Some(group) = geometry.backup_group {
         // A backup superblock opens its block; only the one in block 0 lies 1024 bytes in.
         let mut block = [0; 4096];
-        put(&mut block, 0, superblock(plan, free, group));
+        put(
+            &mut block,
+            0,
+            superblock(geometry, plan.inodes_used(), free, group),
+        );
         let start = group * BLOCKS_PER_GROUP;
         sink.write_block(start, &block)?;
         for (index, descriptors) in (1..).zip(gdt.as_chunks().0) {
@@ -205,8 +213,23 @@ pub fn synthesize_staging(
 pub fn synthesize_header(plan: &Ext4Plan<'_>) -> Vec<Block> {
     let Ok((gdt, free)) = groups::<Infallible>(plan, |_, _, _| Ok(()));
     let mut first = [0; 4096];
-    put(&mut first, 1024, superblock(plan, free, 0));
+    let superblock = superblock(&plan.geometry, plan.inodes_used(), free, 0);
+    put(&mut first, 1024, superblock);
     let mut header = vec![first];
     header.extend_from_slice(gdt.as_chunks().0);
     header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::set_bits;
+
+    #[test]
+    fn set_bits_stops_at_the_ends_of_a_range_within_its_bytes() {
+        let mut bitmap = [0; 3];
+        set_bits(&mut bitmap, 5..5);
+        assert_eq!(bitmap, [0; 3]);
+        set_bits(&mut bitmap, 5..18);
+        assert_eq!(bitmap, [0xE0, 0xFF, 0x03]);
+    }
 }

@@ -11,7 +11,8 @@ use ntfs_core::{
 };
 use ntfs_ops::{AuditReport, PathIndex};
 
-use crate::refusal::EXAMPLES;
+use crate::geometry::Span;
+use crate::refusal::{EXAMPLES, listed};
 use crate::{
     ANCHOR_INO, BLOCK_SIZE, Blocker, DirEntry, FIRST_INO, FST_INO, Kind, LOST_FOUND_INO,
     MAX_FILE_BLOCKS, PlanOptions, ROOT_INO, Refusal, Times, Timestamp, UNDO_INO,
@@ -31,9 +32,11 @@ const FST: &str = ".fst";
 const MAX_TARGET: usize = BLOCK_SIZE as usize - 1;
 /// Bytes of a directory block that entries fill; a checksum takes the twelve that are left.
 const DIR_BLOCK: usize = BLOCK_SIZE as usize - 12;
-/// The most links that ext4 counts for a directory. One with more has a count of 1, which
-/// stands for not counting.
-const DIR_LINK_MAX: usize = 65000;
+/// The most links that ext4 counts for an inode. Only a directory with a hash tree may have
+/// more, and no directory has one before the conversion is finalized.
+const LINK_MAX: u16 = 65000;
+/// The bits of a mode that say what kind of file it is the mode of.
+const S_IFMT: u32 = 0o170_000;
 
 /// The clusters that `$BadClus` lists as bad.
 pub(crate) fn bad_clusters(model: &VolumeModel) -> Vec<Range<u64>> {
@@ -67,19 +70,22 @@ pub(crate) fn state(
         )
     };
     let (backup, damage): (Vec<_>, Vec<_>) = model.diagnostics.iter().partition(backup);
-    // Whatever state could not be read has left a diagnostic that says why.
-    let unknown = model.bitmap.is_none()
-        || model.volume_info.is_none()
-        || matches!(model.logfile, None | Some(LogFileState::Corrupt))
-        || model.hibernation == Hibernation::Unknown;
+    // Whatever could not be read at all has left a diagnostic that says why.
+    let unread = model.bitmap.is_none() || model.volume_info.is_none() || model.logfile.is_none();
     let corruptions = audit.summary.corruptions.max(damage.len() as u64);
-    if corruptions != 0 || unknown {
+    if corruptions != 0 || unread {
         let corruptions = corruptions.max(1);
         refusals.push(Refusal::Corrupt { corruptions });
     }
     refusals.extend(backup.into_iter().map(|diagnostic| Refusal::BackupBoot {
         problem: diagnostic.to_string(),
     }));
+    // The anchor would hold on to them like to anything else that `$Bitmap` has allocated,
+    // but a bitmap that is wrong about them is not one to build on.
+    let clusters = audit.summary.leaked_clusters;
+    if clusters != 0 {
+        refusals.push(Refusal::LeakedClusters { clusters });
+    }
 
     let unclean = VolumeInformation::DIRTY | VolumeInformation::CHKDSK_UNDERWAY;
     if model
@@ -89,25 +95,41 @@ pub(crate) fn state(
         refusals.push(Refusal::Dirty);
     }
     // `Empty` is how mkntfs and ntfs-3g leave a journal that holds nothing.
-    if model.logfile == Some(LogFileState::Dirty) {
-        refusals.push(Refusal::UnreplayedJournal);
-    }
-    if matches!(
-        model.hibernation,
-        Hibernation::Hibernated | Hibernation::Resuming
-    ) {
-        refusals.push(Refusal::Hibernated);
-    }
+    refusals.extend(match model.logfile {
+        Some(LogFileState::Dirty) => Some(Refusal::UnreplayedJournal),
+        Some(LogFileState::Corrupt) => Some(Refusal::UnknownJournal),
+        _ => None,
+    });
+    refusals.extend(match model.hibernation {
+        Hibernation::Hibernated | Hibernation::Resuming => Some(Refusal::Hibernated),
+        Hibernation::Unknown => Some(Refusal::UnknownHibernation),
+        Hibernation::Inactive => None,
+    });
     let cluster_size = model.boot.cluster_size;
     if !u64::from(cluster_size).is_multiple_of(BLOCK_SIZE) {
         refusals.push(Refusal::ClusterSize { cluster_size });
     }
+    let span = Span::of(&model.boot);
+    if span.too_large() {
+        let bytes = span.backup_vbr_offset;
+        refusals.push(Refusal::VolumeTooLarge { bytes });
+    }
     let bad = bad_clusters(model);
-    if !bad.is_empty() && !options.map_bad_blocks {
-        let clusters = bad.iter().map(|bad| bad.end - bad.start).sum();
+    // Where a cluster starts, in bytes, which say so whatever the size of a cluster.
+    let at = |cluster: u64| cluster.saturating_mul(cluster_size.into());
+    let under_header = |bad: &Range<u64>| at(bad.start) < span.header() * BLOCK_SIZE;
+    // e2fsprogs reads the list of the bad blocks inode in 32 bits, and takes the highest
+    // number that these hold for none at all.
+    let past_bad_blocks_inode = |bad: &Range<u64>| at(bad.end) > u64::from(u32::MAX) * BLOCK_SIZE;
+    let (under_header, past_bad_blocks_inode) = (
+        bad.iter().any(under_header),
+        bad.iter().any(past_bad_blocks_inode),
+    );
+    if !bad.is_empty() && (under_header || past_bad_blocks_inode || !options.map_bad_blocks) {
         refusals.push(Refusal::BadClusters {
-            clusters,
-            under_header: false,
+            clusters: bad.iter().map(|bad| bad.end - bad.start).sum(),
+            under_header,
+            past_bad_blocks_inode,
         });
     }
     refusals
@@ -198,27 +220,44 @@ impl<'m> Planned<'m> {
     }
 }
 
-/// Files that stand in the way, by what it is about them.
+/// How many there are of something, and where the first few of them are.
 #[derive(Default)]
-struct Tally(BTreeMap<Blocker, (u64, Vec<String>)>);
+struct Listed {
+    count: u64,
+    examples: Vec<String>,
+}
 
-impl Tally {
-    fn add(&mut self, blocker: Blocker, path: impl FnOnce() -> String) {
-        let (files, examples) = self.0.entry(blocker).or_default();
-        *files += 1;
-        if examples.len() < EXAMPLES {
-            examples.push(path());
+impl Listed {
+    fn add(&mut self, path: impl FnOnce() -> String) {
+        self.count += 1;
+        if self.examples.len() < EXAMPLES {
+            self.examples.push(path());
         }
     }
 }
 
-/// What is carried over other than as it is.
+/// Files that stand in the way, by what it is about them.
+#[derive(Default)]
+struct Tally(BTreeMap<Blocker, Listed>);
+
+impl Tally {
+    fn add(&mut self, blocker: Blocker, path: impl FnOnce() -> String) {
+        self.0.entry(blocker).or_default().add(path);
+    }
+}
+
+/// What is carried over other than as it is, and what a refusal has to say besides which
+/// files it is about.
 #[derive(Default)]
 struct Notes {
     /// Junctions and absolute symlinks.
     absolute: u64,
     /// Alternate data streams that are left out.
-    dropped: u64,
+    dropped: Listed,
+    /// Bytes that the LZNT1-compressed streams expand to.
+    compressed: u64,
+    /// Bytes that the WOF-compressed files expand to.
+    wof: u64,
 }
 
 fn entry(ino: u32, kind: Kind, name: &str) -> DirEntry {
@@ -258,6 +297,14 @@ pub(crate) fn walk<'m>(
         Timestamp::from_filetime(info.modified)
     });
     let directory = Kind::Directory;
+    let (mut tally, mut notes) = (Tally::default(), Notes::default());
+    // The root directory has streams and can be a link like any other, though to nothing
+    // that could stand in for it.
+    let path = || index.path(0);
+    let mut block = |blocker| tally.add(blocker, path);
+    if examine(root, options, &path, &mut block, &mut notes).0 != directory {
+        block(Blocker::Link);
+    }
     let mut entries = dots(ROOT_INO, ROOT_INO);
     entries.push(entry(LOST_FOUND_INO, directory, LOST_FOUND));
     entries.push(entry(FST_INO, directory, FST));
@@ -275,7 +322,6 @@ pub(crate) fn walk<'m>(
     // The node that each of `rest` was first found as, which is where its path comes from.
     let mut found_as = vec![0; rest.len()];
 
-    let (mut tally, mut notes) = (Tally::default(), Notes::default());
     // The inode of each node and of each file; zero for what is left out.
     let mut ino_of_node = vec![0; nodes.len()];
     let mut ino_of_file = vec![0; model.files.len()];
@@ -296,13 +342,15 @@ pub(crate) fn walk<'m>(
             excluded += 1;
             continue;
         }
-        let name = name.to_path_component().unwrap_or_else(|_| {
-            tally.add(Blocker::Name, || index.path(id));
-            name.to_string()
-        });
+        let path = || index.path(id);
+        // A name that ext4 cannot hold gets no entry, and so is in no other name's way.
+        let name = name.to_path_component().ok();
+        if name.is_none() {
+            tally.add(Blocker::Name, path);
+        }
         if ino_of_file[at] == 0 {
-            let mut block = |blocker| tally.add(blocker, || index.path(id));
-            let (kind, mut content) = examine(file, options, &mut block, &mut notes);
+            let mut block = |blocker| tally.add(blocker, path);
+            let (kind, mut content) = examine(file, options, &path, &mut block, &mut notes);
             // Windows keeps a link to a directory as a directory, though an empty one.
             if kind == Kind::Symlink && !index.children(id).is_empty() {
                 block(Blocker::Link);
@@ -324,9 +372,14 @@ pub(crate) fn walk<'m>(
             parent => &mut rest[slot(parent)].content,
         };
         // What lies in a link has been reported along with the link.
-        if let Content::Directory(blocks) = siblings {
+        if let (Content::Directory(blocks), Some(name)) = (siblings, name) {
             blocks[0].push(DirEntry { ino, kind, name });
-            rest[slot(ino)].links += 1;
+            let links = &mut rest[slot(ino)].links;
+            // The first name too many is the one that the file is reported for.
+            if *links == LINK_MAX {
+                tally.add(Blocker::TooManyLinks, path);
+            }
+            *links = links.saturating_add(1);
         }
     }
 
@@ -354,20 +407,27 @@ pub(crate) fn walk<'m>(
                 format!("{}/{}", directory.trim_end_matches('/'), pair[0])
             });
         }
-        // Its own two entries and one for each directory in it.
+        // Its own two entries and one for each directory in it. A count of 1, which stands
+        // for not counting, is not for a directory without a hash tree to have.
         let links = entries.iter().filter(|entry| entry.kind == directory);
-        planned.links = match links.count() {
-            links if links > DIR_LINK_MAX => 1,
-            links => links as u16,
-        };
+        let links = links.count();
+        if links > usize::from(LINK_MAX) {
+            tally.add(Blocker::TooManyLinks, || index.path(node));
+        }
+        planned.links = links as u16;
         *blocks = pack(entries);
     }
 
     if !tally.0.is_empty() {
         let blockers = tally.0.into_iter();
-        let refusal = |(blocker, (files, examples))| Refusal::Files {
+        let refusal = |(blocker, Listed { count, examples })| Refusal::Files {
             blocker,
-            files,
+            files: count,
+            uncompressed_bytes: match blocker {
+                Blocker::Compressed => Some(notes.compressed),
+                Blocker::Wof => Some(notes.wof),
+                _ => None,
+            },
             examples,
         };
         return Err(blockers.map(refusal).collect());
@@ -388,7 +448,13 @@ pub(crate) fn walk<'m>(
         "junctions and absolute symlinks that keep their Windows targets, which lead nowhere \
          on Linux",
     );
-    note(notes.dropped, "alternate data streams that are left out");
+    let Listed { count, examples } = notes.dropped;
+    if count != 0 {
+        let dropped = listed(count, &examples);
+        warnings.push(format!(
+            "alternate data streams that are left out: {dropped}"
+        ));
+    }
     Ok(Namespace {
         root,
         rest,
@@ -397,12 +463,13 @@ pub(crate) fn walk<'m>(
     })
 }
 
-/// Decides what `file` becomes, and reports through `block` whatever keeps it from being
-/// carried over. A file that is blocked still becomes something, so that the rest of the tree
-/// can be examined around it.
+/// Decides what `file`, which is found at `path`, becomes, and reports through `block`
+/// whatever keeps it from being carried over. A file that is blocked still becomes something,
+/// so that the rest of the tree can be examined around it.
 fn examine<'m>(
     file: &'m File,
     options: &PlanOptions,
+    path: &dyn Fn() -> String,
     block: &mut dyn FnMut(Blocker),
     notes: &mut Notes,
 ) -> (Kind, Content<'m>) {
@@ -413,13 +480,25 @@ fn examine<'m>(
     if data().any(|stream| stream.encrypted) {
         block(Blocker::Encrypted);
     }
-    if data().any(|stream| stream.compressed) {
+    let mut compressed = data().filter(|stream| stream.compressed).peekable();
+    if compressed.peek().is_some() {
         block(Blocker::Compressed);
+        let expanded = |bytes: u64, stream: &Stream| bytes.saturating_add(stream.size());
+        notes.compressed = compressed.fold(notes.compressed, expanded);
+    }
+    // WSL 1 keeps a FIFO, a socket or a device node as a file that only its mode tells from
+    // any other, and whose contents mean nothing.
+    let special =
+        |mode: u32| matches!(mode & S_IFMT, 0o010_000 | 0o020_000 | 0o060_000 | 0o140_000);
+    if file.wsl.mode.is_some_and(special) {
+        block(Blocker::SpecialFile);
     }
     let alternate = || data().filter(|stream| !stream.name.units().is_empty());
-    let zone = |stream: &Stream| stream.name == *"Zone.Identifier";
+    let zone = |stream: &Stream| stream.name.eq_ignore_ascii_case("Zone.Identifier");
     if options.drop_ads || (options.drop_zone_identifier && alternate().all(zone)) {
-        notes.dropped += alternate().count() as u64;
+        for stream in alternate() {
+            notes.dropped.add(|| format!("{}:{}", path(), stream.name));
+        }
     } else if !alternate().all(zone) {
         block(Blocker::AlternateStream);
     } else if alternate().next().is_some() {
@@ -441,7 +520,12 @@ fn examine<'m>(
         Some(ReparseKind::WslSymlink { target }) => Some(Some(target.to_vec())),
         Some(kind) => {
             block(match kind {
-                ReparseKind::Wof => Blocker::Wof,
+                // The unnamed stream is a hole as large as what the file expands to.
+                ReparseKind::Wof => {
+                    let expanded = file.stream(AttrType::DATA, "").map_or(0, Stream::size);
+                    notes.wof = notes.wof.saturating_add(expanded);
+                    Blocker::Wof
+                }
                 ReparseKind::Dedup => Blocker::Dedup,
                 ReparseKind::Cloud => Blocker::Cloud,
                 _ => Blocker::UnknownReparse,

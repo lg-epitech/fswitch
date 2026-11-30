@@ -136,6 +136,9 @@ impl Pool {
                 starts.push(range.start);
                 range.start += len;
             }
+            if starts.len() as u64 == count {
+                break;
+            }
         }
         self.left -= len * starts.len() as u64;
         self.taken += len * starts.len() as u64;

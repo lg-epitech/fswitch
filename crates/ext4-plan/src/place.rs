@@ -8,11 +8,11 @@ use std::{iter, slice};
 
 use ntfs_core::{BootSector, ClusterBitmap, Content as Stored, Stream, VolumeModel};
 
-use crate::geometry::{self, Geometry, Group};
+use crate::geometry::{self, Geometry, Group, Span};
 use crate::preflight::{Content, Namespace, Planned, bad_clusters};
-use crate::ranges::{Blocks, Pool, len, merged, overlaps, subtract};
+use crate::ranges::{Blocks, Pool, len, merged, subtract};
 use crate::{
-    ANCHOR_INO, BAD_INO, BLOCK_SIZE, BLOCKS_PER_GROUP, Body, DESC_SIZE, EXT_INIT_MAX_LEN,
+    ANCHOR_INO, BAD_INO, BLOCK_SIZE, BLOCKS_PER_GROUP, Body, EXT_INIT_MAX_LEN,
     EXT_UNWRITTEN_MAX_LEN, Ext4Plan, Extent, FAST_SYMLINK_MAX, FIRST_INO, INODES_PER_BLOCK, Inode,
     Kind, MAX_FILE_BLOCKS, PlanBudget, PlanOptions, ROOT_INO, Refusal, Source, Staged, Times, Tree,
     invariant, tree_levels,
@@ -58,7 +58,8 @@ struct Layout<'m> {
     left: u64,
 }
 
-/// Lays the filesystem out, with as many inodes as the free space has room for.
+/// Lays the filesystem out, with as many inodes as the free space has room for. The volume
+/// is one that [`preflight::state`](crate::preflight::state) has nothing to say against.
 pub(crate) fn place<'m>(
     model: &'m VolumeModel,
     bitmap: &ClusterBitmap,
@@ -67,28 +68,21 @@ pub(crate) fn place<'m>(
 ) -> Result<Ext4Plan<'m>, Refusal> {
     let boot = &model.boot;
     let ratio = u64::from(boot.cluster_size) / BLOCK_SIZE;
-    // The volume ends where its backup boot sector starts. Whatever is left of it past the
-    // last whole block is nothing that ext4 lays claim to, so the two never meet.
-    let backup_vbr_offset = boot.total_sectors * u64::from(boot.bytes_per_sector);
-    let total_blocks = backup_vbr_offset / BLOCK_SIZE;
-    let groups = total_blocks.div_ceil(BLOCKS_PER_GROUP);
-    let gdt_blocks = (groups * DESC_SIZE).div_ceil(BLOCK_SIZE);
-    let header = 1 + gdt_blocks;
+    let span = Span::of(boot);
+    let Span {
+        backup_vbr_offset,
+        total_blocks,
+        groups,
+        gdt_blocks,
+    } = span;
+    let header = span.header();
 
     let blocks = |clusters: &Range<u64>| {
         let block = |cluster: u64| cluster.saturating_mul(ratio).min(total_blocks);
         block(clusters.start)..block(clusters.end)
     };
     let allocated = merged(claims(model, bitmap).iter().map(blocks).collect());
-    let listed = bad_clusters(model);
-    let bad = merged(listed.iter().map(blocks).collect());
-    if overlaps(&bad, &(0..header)) {
-        let clusters = listed.iter().map(|bad| bad.end - bad.start).sum();
-        return Err(Refusal::BadClusters {
-            clusters,
-            under_header: true,
-        });
-    }
+    let bad = merged(bad_clusters(model).iter().map(blocks).collect());
     let free = subtract(slice::from_ref(&(header..total_blocks)), &allocated);
     let backup_group = geometry::backup_group(&free, groups, header);
     let backup = backup_group.map(|group| {
@@ -111,11 +105,12 @@ pub(crate) fn place<'m>(
     };
     let needed = u64::from(FIRST_INO) - 1 + namespace.rest.len() as u64;
     // The first count that makes for a layout is the one. There is always one to try, and
-    // if none will do, the least of them says why.
+    // if none will do, the least of them says why. Fewer inodes leave no fewer blocks to pin.
+    let counts = geometry::inode_counts(needed, groups, len(&site.free), options.max_extra_inodes);
     let mut attempt = None;
-    for inodes_per_group in geometry::inode_counts(needed, groups, len(&site.free))? {
+    for inodes_per_group in counts? {
         attempt = Some(site.attempt(inodes_per_group));
-        if matches!(attempt, Some(Ok(_))) {
+        if matches!(attempt, Some(Ok(_) | Err(Refusal::PinnedTooLarge { .. }))) {
             break;
         }
     }
@@ -328,8 +323,8 @@ impl<'m> Site<'_, 'm> {
         });
         if pool.overdrawn() || pool.left() < reserve {
             return Err(Refusal::InsufficientSpace {
-                needed_blocks: pool.taken() + reserve,
-                free_blocks: len(&self.free),
+                needed_blocks: taken + reserve,
+                free_blocks: len(&self.free) + backup,
             });
         }
         Ok(Layout {
@@ -424,7 +419,10 @@ impl<'m> Work<'_, 'm> {
         // Clusters past the end of the file are left to the anchor.
         let blocks = size.div_ceil(BLOCK_SIZE);
         let valid = data.initialized_size.min(size);
-        // Blocks that hold nothing but valid data, as far as the file goes.
+        // Blocks that hold nothing but valid data, as far as the file goes. The last block of
+        // a file that is valid to its end stays where it is, with whatever its cluster holds
+        // past that end: copying it would cost every file a block, so it is zeroed in place
+        // once the conversion is finalized and there is no going back to NTFS.
         let whole = if valid == size {
             blocks
         } else {
@@ -438,9 +436,11 @@ impl<'m> Work<'_, 'm> {
             let Some(lcn) = run.lcn else {
                 continue;
             };
-            let start = run.vcn * ratio;
-            let end = ((run.vcn + run.clusters) * ratio).min(blocks);
-            let physical = |logical: u64| lcn * ratio + (logical - start);
+            // A run that a damaged record puts past any number of blocks maps none of them.
+            let start = run.vcn.saturating_mul(ratio);
+            let end = run.vcn.saturating_add(run.clusters);
+            let end = end.saturating_mul(ratio).min(blocks);
+            let physical = |logical: u64| lcn.saturating_mul(ratio).saturating_add(logical - start);
             let stop = end.min(whole);
             if start < stop {
                 self.keep(extents, start, physical(start), stop - start, Some(size));
