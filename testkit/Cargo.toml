@@ -1,0 +1,15 @@
+[package]
+name = "testkit"
+description = "Test fixtures for fs-tools: mkntfs images and hand-built NTFS structures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ntfs-core = { path = "../crates/ntfs-core" }
+
+[lints]
+workspace = true

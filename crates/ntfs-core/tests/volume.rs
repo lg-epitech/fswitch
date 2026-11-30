@@ -872,6 +872,23 @@ fn classifies_logfile_restart_pages() {
     write(&mut volume, logfile + 4096, &restart_page(20, 0, 0));
     assert_eq!(state(&volume), Some(LogFileState::Dirty));
 
+    // Nothing behind the two pages is read, so a sector that fails further into the journal
+    // has no say in their state. It does in whether an erased journal is erased all the way.
+    let bad = logfile as u64 + (64 << 10);
+    let failing = |volume: MemReader| {
+        let bad = bad..bad + 512;
+        open(&BadSectors { volume, bad }).logfile
+    };
+    assert_eq!(
+        failing(MemReader(volume.0.clone())),
+        Some(LogFileState::Dirty)
+    );
+    assert_eq!(failing(fresh()), None);
+    // A first page that is neither a restart page nor erased settles it without reading on.
+    let mut garbled = fresh();
+    garbled.0[logfile] = 0;
+    assert_eq!(failing(garbled), Some(LogFileState::Corrupt));
+
     // Tearing that page does not make the older, clean one authoritative: what the newer one
     // recorded is lost, and nothing here replays the journal to find out.
     volume.0[logfile + 4096 + 1022] ^= 0xFF;
@@ -1455,6 +1472,185 @@ fn holds_records_against_the_mft_bitmap_both_ways() {
 }
 
 #[test]
+fn holds_records_against_no_more_of_the_mft_bitmap_than_is_stored() {
+    let mut volume = fresh();
+    let model = open(&volume);
+    let upcase = find(&model, "$UpCase").record;
+    // $MFT's valid data ends after 24 records and its bitmap's after the three bytes that
+    // cover them. The byte behind reads as zeroes, which would pass the three records that
+    // $MFT still holds off as free.
+    for record in [
+        record_offset(&model, 0),
+        model.boot.mft_mirr_lcn as usize * CLUSTER,
+    ] {
+        let data = attribute_offset(&volume, record, 0x80);
+        put(&mut volume.0, data + 56, (24 * RECORD as u64).to_le_bytes());
+        let bitmap = attribute_offset(&volume, record, 0xB0);
+        put(&mut volume.0, bitmap + 56, 3u64.to_le_bytes());
+    }
+    // What the bitmap does store still counts.
+    let bits = stream_offset(&model, 0, AttrType::BITMAP, "");
+    volume.0[bits + upcase as usize / 8] &= !(1 << (upcase % 8));
+
+    let cut = open(&volume);
+    assert!(
+        matches!(
+            cut.diagnostics[..],
+            [
+                Diagnostic::MalformedAttribute {
+                    record: 0,
+                    ty: AttrType::BITMAP
+                },
+                Diagnostic::UnallocatedRecord { record }
+            ] if record == upcase
+        ),
+        "{:?}",
+        cut.diagnostics
+    );
+    assert_eq!(cut.files.len(), model.files.len() - 3);
+    assert_eq!(
+        cut.hibernation,
+        Hibernation::Unknown,
+        "one of the records may have been hiberfil.sys"
+    );
+}
+
+#[test]
+fn falls_back_on_the_mirror_for_an_unusable_record_0() {
+    let clean = open(&fresh());
+    let record = record_offset(&clean, 0);
+    let rescued = |model: &VolumeModel| {
+        assert_eq!(model.files.len(), clean.files.len());
+        let mft = model.file(0).unwrap();
+        assert!(mft.stream(AttrType::DATA, "").is_some());
+        assert!(model.bitmap.is_some());
+    };
+
+    // Torn: the scan and the mirror check each report what they find of it, too.
+    let mut volume = fresh();
+    volume.0[record + 510] ^= 0xFF;
+    let torn = open(&volume);
+    assert!(
+        matches!(
+            torn.diagnostics[..],
+            [
+                Diagnostic::MftFromMirror {
+                    record: 0,
+                    error: Some(Error::MftBootstrap(_))
+                },
+                Diagnostic::DamagedRecord { record: 0, .. },
+                Diagnostic::MftMirrorMismatch { record: 0 }
+            ]
+        ),
+        "{:?}",
+        torn.diagnostics
+    );
+    rescued(&torn);
+
+    // With the copy torn as well, nothing locates $MFT.
+    volume.0[clean.boot.mft_mirr_lcn as usize * CLUSTER + 510] ^= 0xFF;
+    let lost = VolumeModel::open(&volume).unwrap_err();
+    assert!(matches!(lost, Error::MftBootstrap(_)), "{lost:?}");
+
+    let bad = record as u64..record as u64 + 512;
+    let volume = fresh();
+    let unreadable = open(&BadSectors { volume, bad });
+    assert!(
+        matches!(
+            unreadable.diagnostics[..],
+            [
+                Diagnostic::MftFromMirror {
+                    record: 0,
+                    error: Some(Error::Io { .. })
+                },
+                Diagnostic::UnreadableRecord { record: 0, .. },
+                Diagnostic::MftMirrorUnreadable { record: 0, .. }
+            ]
+        ),
+        "{:?}",
+        unreadable.diagnostics
+    );
+    rescued(&unreadable);
+
+    // Sound but for a $DATA flagged sparse, which no $MFT is: the record stays as the volume
+    // holds it, and the copy only locates the others.
+    let mut volume = fresh();
+    let data = attribute_offset(&volume, record, 0x80);
+    volume.0[data + 13] |= 0x80;
+    let misleading = open(&volume);
+    assert!(
+        matches!(
+            misleading.diagnostics[..],
+            [
+                Diagnostic::MftFromMirror {
+                    record: 0,
+                    error: Some(Error::MftBootstrap(_))
+                },
+                Diagnostic::MftMirrorMismatch { record: 0 }
+            ]
+        ),
+        "{:?}",
+        misleading.diagnostics
+    );
+    rescued(&misleading);
+    let mft = misleading.file(0).unwrap();
+    assert!(mft.stream(AttrType::DATA, "").unwrap().sparse);
+}
+
+#[test]
+fn restores_a_lost_system_record_from_the_mirror() {
+    let mut volume = fresh();
+    let clean = open(&volume);
+    // $Volume, torn.
+    volume.0[record_offset(&clean, 3) + 510] ^= 0xFF;
+    let restored = open(&volume);
+    assert!(
+        matches!(
+            restored.diagnostics[..],
+            [
+                Diagnostic::DamagedRecord { record: 3, .. },
+                Diagnostic::MftFromMirror {
+                    record: 3,
+                    error: None
+                },
+                Diagnostic::MftMirrorMismatch { record: 3 }
+            ]
+        ),
+        "{:?}",
+        restored.diagnostics
+    );
+    assert_eq!(restored.files.len(), clean.files.len());
+    assert_eq!(restored.volume_info, clean.volume_info);
+    assert_eq!(restored.volume_name.unwrap().to_string(), LABEL);
+
+    // Blank, as a sector that was written over is: the scan takes it for a slot that was never
+    // put to use, as this one always is.
+    let mut blank = fresh();
+    let record = record_offset(&clean, 3);
+    blank.0[record..record + RECORD].fill(0);
+    let restored = open(&blank);
+    assert!(
+        matches!(
+            restored.diagnostics[..],
+            [
+                Diagnostic::MftFromMirror {
+                    record: 3,
+                    error: None
+                },
+                Diagnostic::MftMirrorMismatch { record: 3 }
+            ]
+        ),
+        "{:?}",
+        restored.diagnostics
+    );
+    assert_eq!(restored.volume_info, clean.volume_info);
+
+    // A copy that is torn as well stands in for nothing.
+    volume.0[clean.boot.mft_mirr_lcn as usize * CLUSTER + 3 * RECORD + 510] ^= 0xFF;
+    assert!(open(&volume).file(3).is_none());
+}
+
+#[test]
 fn reports_mirror_too_short_for_its_four_records() {
     let mut volume = fresh();
     let model = open(&volume);
@@ -1704,6 +1900,29 @@ fn reads_compressed_stream() {
         matches!(misplaced, Err(Error::CompressionLayout { vcn: 0 })),
         "{misplaced:?}"
     );
+
+    // Unit 0 without the hole behind its two clusters, as runs that were cut short leave it:
+    // nothing tells LZNT1 from data stored as it is any more, so that it reads as neither.
+    let Content::NonResident(mapping) = &data.content else {
+        panic!("resident")
+    };
+    let cut = |size: u64| Stream {
+        content: Content::NonResident(NonResident {
+            runs: mapping.runs[..1].to_vec(),
+            data_size: size,
+            initialized_size: size,
+            ..mapping.clone()
+        }),
+        ..data.clone()
+    };
+    let truncated = read_stream_range(&volume, &model.boot, &cut(UNIT as u64), 0, &mut [0; 512]);
+    assert!(
+        matches!(truncated, Err(Error::Unmapped { vcn: 2 })),
+        "{truncated:?}"
+    );
+    // Clusters that the data ends in are all there is to its last unit, stored as it is.
+    let stored = read_stream(&volume, &model.boot, &cut(5000)).unwrap();
+    assert!(stored == volume.0[3000 * CLUSTER..][..5000]);
 
     // A back-reference reaching before the start of its chunk is an error, not garbage.
     volume.0[3000 * CLUSTER + 6] = 0x2F;

@@ -9,7 +9,7 @@ use crate::attr::{
     AttrType, Content, FileName, FileRef, NonResident, NtfsName, ReparsePoint, StandardInformation,
     Stream, WslMetadata,
 };
-use crate::bitmap::is_stored;
+use crate::bitmap::stored_len;
 use crate::stream::{read_at_most, read_stream_range, zeroed};
 use crate::{
     BlockReader, BootSector, Diagnostic, Error, File, RecordError, Run, fixup, le, runlist,
@@ -34,6 +34,7 @@ const END_OF_ATTRIBUTES: u32 = 0xFFFF_FFFF;
 
 /// One in-use MFT record: either a file's base record or an extension holding more of its
 /// attributes.
+#[derive(Clone)]
 struct Record {
     sequence: u16,
     hard_links: u16,
@@ -57,6 +58,7 @@ enum Slot {
 }
 
 /// An attribute as one record holds it; a non-resident stream may span several.
+#[derive(Clone)]
 struct Extent {
     /// First VCN this extent maps; zero for resident attributes.
     lowest_vcn: u64,
@@ -78,8 +80,21 @@ pub(crate) fn load(
     boot: &BootSector,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<File>, Error> {
-    let mft = bootstrap(reader, boot)?;
+    let (mft, mirrored) = bootstrap(reader, boot, diagnostics)?;
     let mut slots = scan(reader, boot, &mft, diagnostics);
+    // A record 0 that the scan found no more usable than the bootstrap did, and has said so,
+    // gives way to the copy that stood in there. So does one that has `$MFT` lie elsewhere
+    // than the copy found it: the clusters that the records are in would pass for leaked, and
+    // its size for their number. One that parses and agrees stays, as what the volume holds,
+    // however unfit it was to locate `$MFT`.
+    if let (Some(slot), Some((record, found))) = (slots.first_mut(), mirrored)
+        && !matches!(slot, Slot::Live(primary)
+            if primary.base.is_none() && opening_data(primary) == opening_data(&record))
+    {
+        *slot = Slot::Live(record);
+        diagnostics.extend(found);
+    }
+    restore(reader, boot, &mut slots, diagnostics);
 
     let mut files = Vec::new();
     for number in 0..slots.len() {
@@ -165,26 +180,94 @@ pub(crate) fn load(
     Ok(files)
 }
 
-/// Assembles the complete `$MFT` data stream from record 0, following its attribute list into
-/// extension records when the MFT is fragmented enough to need them.
-fn bootstrap(reader: &dyn BlockReader, boot: &BootSector) -> Result<Stream, Error> {
+/// Record 0 as `$MFTMirr` holds it, with whatever was found wrong with its attributes.
+type Mirrored = (Record, Vec<Diagnostic>);
+
+/// Locates `$MFT` through record 0. One that cannot be used, or that locates only part of what
+/// its copy in `$MFTMirr` locates in full, gives way to that copy, which is then returned as
+/// well.
+fn bootstrap(
+    reader: &dyn BlockReader,
+    boot: &BootSector,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Stream, Option<Mirrored>), Error> {
+    // The scan parses the primary again, and reports whatever is wrong with its attributes.
+    let (partial, error) = match locate(reader, boot, boot.mft_lcn, &mut Vec::new()) {
+        Ok((mft, _)) => match whole(boot, &mft) {
+            Ok(()) => return Ok((mft, None)),
+            Err(error) => (Some(mft), error),
+        },
+        Err(error) => (None, error),
+    };
+    let mut found = Vec::new();
+    let copy = locate(reader, boot, boot.mft_mirr_lcn, &mut found).ok();
+    // Part of `$MFT` is better than none of it, but no better in the copy than in the primary.
+    let copy = copy.filter(|(mft, _)| partial.is_none() || whole(boot, mft).is_ok());
+    match (copy, partial) {
+        (Some((mft, copy)), _) => {
+            let (record, error) = (0, Some(error));
+            diagnostics.push(Diagnostic::MftFromMirror { record, error });
+            Ok((mft, Some((copy, found))))
+        }
+        // The scan and the checks of every stream report what these runs lack.
+        (None, Some(mft)) => Ok((mft, None)),
+        // Whatever the copy lacks, the primary's failure is the one worth reporting.
+        (None, None) => Err(error),
+    }
+}
+
+/// Whether the runs of `mft` locate every record that it holds: none of them leaves the
+/// volume, and they reach the end of its valid data.
+fn whole(boot: &BootSector, mft: &Stream) -> Result<(), Error> {
+    let Content::NonResident(data) = &mft.content else {
+        return Ok(());
+    };
+    if let Some(lcn) = stray_run(boot, data) {
+        return Err(Error::OutOfVolume { lcn });
+    }
+    let vcn = data.clusters();
+    if vcn.saturating_mul(boot.cluster_size.into()) < data.data_size.min(data.initialized_size) {
+        return Err(Error::Unmapped { vcn });
+    }
+    Ok(())
+}
+
+/// The unnamed, non-resident `$DATA` that `record` holds from its first cluster on, which in
+/// record 0 is where `$MFT` lies.
+fn opening_data(record: &Record) -> Option<&NonResident> {
+    let mut extents = record.extents.iter().filter(|extent| {
+        extent.lowest_vcn == 0
+            && extent.stream.ty == AttrType::DATA
+            && extent.stream.name.units().is_empty()
+    });
+    extents.find_map(|extent| match &extent.stream.content {
+        Content::NonResident(data) => Some(data),
+        Content::Resident(_) => None,
+    })
+}
+
+/// Assembles the complete `$MFT` data stream from the copy of record 0 at `lcn`, following its
+/// attribute list into extension records when the MFT is fragmented enough to need them. Also
+/// returns the record itself.
+fn locate(
+    reader: &dyn BlockReader,
+    boot: &BootSector,
+    lcn: u64,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Stream, Record), Error> {
     let size = boot.mft_record_size as usize;
     let is_data = |extent: &Extent| {
         let stream = &extent.stream;
         let non_resident = matches!(stream.content, Content::NonResident(_));
         stream.ty == AttrType::DATA && stream.name.units().is_empty() && non_resident
     };
-    let parse = |number, raw: &mut [u8], what| {
-        let record = parse_record(number, raw, &mut Vec::new()).ok().flatten();
-        record.ok_or(Error::MftBootstrap(what))
-    };
-
-    let offset = boot.mft_lcn * u64::from(boot.cluster_size);
     let mut raw = vec![0; size];
+    let offset = lcn * u64::from(boot.cluster_size);
     reader
         .read_exact_at(offset, &mut raw)
         .map_err(Error::io(offset))?;
-    let base = parse(0, &mut raw, "record 0 is damaged")?;
+    let base = parse_record(0, &mut raw, diagnostics).ok().flatten();
+    let base = base.ok_or(Error::MftBootstrap("record 0 is damaged"))?;
     if base.base.is_some() {
         return Err(Error::MftBootstrap("record 0 is an extension record"));
     }
@@ -192,7 +275,7 @@ fn bootstrap(reader: &dyn BlockReader, boot: &BootSector) -> Result<Stream, Erro
         record: 0,
         sequence: base.sequence,
     };
-    let mut extents = base.extents;
+    let mut extents = base.extents.clone();
     let data = extents
         .iter()
         .position(|extent| is_data(extent) && extent.lowest_vcn == 0);
@@ -225,7 +308,10 @@ fn bootstrap(reader: &dyn BlockReader, boot: &BootSector) -> Result<Stream, Erro
             if read_stream_range(reader, boot, &mft, offset, &mut raw)? != size {
                 return Err(Error::MftBootstrap("extension record lies outside $MFT"));
             }
-            let record = parse(entry.file.record, &mut raw, "extension record is damaged")?;
+            // The scan comes by this record too, and reports what its attributes lack.
+            let record = parse_record(entry.file.record, &mut raw, &mut Vec::new());
+            let record = record.ok().flatten();
+            let record = record.ok_or(Error::MftBootstrap("extension record is damaged"))?;
             if record.base != Some(owner) || record.sequence != entry.file.sequence {
                 return Err(Error::MftBootstrap(
                     "extension record belongs to another file",
@@ -246,7 +332,40 @@ fn bootstrap(reader: &dyn BlockReader, boot: &BootSector) -> Result<Stream, Erro
             "$MFT is sparse, compressed or encrypted",
         ));
     }
-    Ok(mft)
+    Ok((mft, base))
+}
+
+/// Has the copies in `$MFTMirr` stand in for those of the records behind record 0 that the
+/// scan lost, each of which it has reported, or found blank, as none of them ever is. A copy is
+/// taken only if it lies within the volume and parses as a base record, which from NTFS 3.1 on
+/// means that it carries the number of the one it replaces.
+fn restore(
+    reader: &dyn BlockReader,
+    boot: &BootSector,
+    slots: &mut [Slot],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let size = u64::from(boot.mft_record_size);
+    let cluster = u64::from(boot.cluster_size);
+    let (mirror, volume) = (boot.mft_mirr_lcn * cluster, boot.total_clusters() * cluster);
+    let mut raw = vec![0; size as usize];
+    for (record, slot) in (0..MIRRORED_RECORDS).zip(slots).skip(1) {
+        if !matches!(slot, Slot::Lost | Slot::Free) {
+            continue;
+        }
+        let mut found = Vec::new();
+        let offset = mirror + record * size;
+        let read = offset + size <= volume && reader.read_exact_at(offset, &mut raw).is_ok();
+        let copy = read
+            .then(|| parse_record(record, &mut raw, &mut found).ok().flatten())
+            .flatten();
+        if let Some(copy) = copy.filter(|copy| copy.base.is_none()) {
+            *slot = Slot::Live(copy);
+            let error = None;
+            diagnostics.push(Diagnostic::MftFromMirror { record, error });
+            diagnostics.extend(found);
+        }
+    }
 }
 
 /// Compares the first records of `$MFT` with their copies in `$MFTMirr`.
@@ -435,17 +554,19 @@ fn verify_bitmap(
         diagnostics.push(Diagnostic::MissingStream { record, ty });
         return;
     };
-    // Zeroes read from a hole or from past the valid data would pass live records off as free.
-    let scanned = slots.len() as u64;
-    if !is_stored(bitmap, scanned.div_ceil(8), boot.cluster_size.into()) {
-        diagnostics.push(Diagnostic::MalformedAttribute { record, ty });
-        return;
-    }
     // The scan stops at the valid data length. Records that `$MFT` holds beyond it were never
     // written, so none of them may be allocated either, as far as the bitmap goes on.
     let size = u64::from(boot.mft_record_size);
+    let scanned = slots.len() as u64;
     let held = mft.backed_size(boot.cluster_size).min(reader.len()) / size;
-    let len = bitmap.backed_size(boot.cluster_size).min(held.div_ceil(8));
+    let stated = bitmap.size().min(held.div_ceil(8));
+    // Zeroes read from a hole or from past the valid data would pass live records off as free,
+    // so only what is stored is held against the scan. Anything short of every scanned record,
+    // and of all that the bitmap states, leaves records unchecked.
+    let len = stored_len(bitmap, boot.cluster_size.into()).min(stated);
+    if len < stated.max(scanned.div_ceil(8)) {
+        diagnostics.push(Diagnostic::MalformedAttribute { record, ty });
+    }
     let read = zeroed(len).and_then(|mut bits| {
         read_stream_range(reader, boot, bitmap, 0, &mut bits)?;
         Ok(bits)
@@ -722,18 +843,23 @@ fn validate(file: &File, boot: &BootSector, diagnostics: &mut Vec<Diagnostic>) {
         if !ordered {
             diagnostics.push(Diagnostic::InconsistentSizes { record, ty });
         }
-        let leaves = |&(lcn, clusters): &(u64, u64)| {
-            lcn.checked_add(clusters)
-                .is_none_or(|end| end > boot.total_clusters())
-        };
-        let mut real = data
-            .runs
-            .iter()
-            .filter_map(|run| Some((run.lcn?, run.clusters)));
-        if let Some((lcn, _)) = real.find(leaves) {
+        if let Some(lcn) = stray_run(boot, data) {
             diagnostics.push(Diagnostic::RunOutOfVolume { record, ty, lcn });
         }
     }
+}
+
+/// Where the first of the runs of `data` that leave the volume starts.
+fn stray_run(boot: &BootSector, data: &NonResident) -> Option<u64> {
+    let leaves = |&(lcn, clusters): &(u64, u64)| {
+        lcn.checked_add(clusters)
+            .is_none_or(|end| end > boot.total_clusters())
+    };
+    let mut real = data
+        .runs
+        .iter()
+        .filter_map(|run| Some((run.lcn?, run.clusters)));
+    real.find(leaves).map(|(lcn, _)| lcn)
 }
 
 /// Appends a continuation extent to `stream` if it starts exactly where the stream ends.

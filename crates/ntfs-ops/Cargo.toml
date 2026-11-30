@@ -1,0 +1,21 @@
+[package]
+name = "ntfs-ops"
+description = "Mount-free NTFS audit, search, disk usage, inspection and salvage"
+keywords = ["ntfs", "filesystem", "recovery", "forensics", "audit"]
+categories = ["filesystem"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ntfs-core = { path = "../ntfs-core", version = "0.1.0" }
+serde.workspace = true
+
+[dev-dependencies]
+testkit = { path = "../../testkit" }
+
+[lints]
+workspace = true

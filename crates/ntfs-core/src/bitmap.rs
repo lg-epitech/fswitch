@@ -94,21 +94,26 @@ impl ClusterBitmap {
 }
 
 /// Whether the first `len` bytes of `stream` are all stored on the volume as they read.
+pub(crate) fn is_stored(stream: &Stream, len: u64, cluster: u64) -> bool {
+    stored_len(stream, cluster) >= len
+}
+
+/// How many leading bytes of `stream` are stored on the volume as they read.
 ///
 /// Holes and bytes past the valid data length read as zeroes, which in a bitmap would pass
 /// whatever it tracks off as free.
-pub(crate) fn is_stored(stream: &Stream, len: u64, cluster: u64) -> bool {
+pub(crate) fn stored_len(stream: &Stream, cluster: u64) -> u64 {
     if stream.compressed || stream.encrypted || stream.sparse {
-        return false;
+        return 0;
     }
     match &stream.content {
-        Content::Resident(data) => data.len() as u64 >= len,
+        Content::Resident(data) => data.len() as u64,
         Content::NonResident(data) => {
-            let clusters = len.div_ceil(cluster);
-            let mut leading = data.runs.iter().take_while(|run| run.vcn < clusters);
-            data.data_size.min(data.initialized_size) >= len
-                && data.clusters() >= clusters
-                && leading.all(|run| run.lcn.is_some())
+            let leading = data.runs.iter().take_while(|run| run.lcn.is_some());
+            let clusters = leading.fold(0u64, |sum, run| sum.saturating_add(run.clusters));
+            data.data_size
+                .min(data.initialized_size)
+                .min(clusters.saturating_mul(cluster))
         }
     }
 }
