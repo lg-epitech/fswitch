@@ -1,17 +1,20 @@
 //! `fst`: native NTFS tooling for Linux. Inspects, audits, searches and salvages volumes
-//! without mounting them, plans their conversion to ext4, and never writes to one.
+//! without mounting them, and converts them to ext4 in place. Nothing but the steps of a
+//! conversion past its plan ever writes to a volume.
 #![forbid(unsafe_code)]
 
+mod migrate;
 mod ntfs;
 mod source;
 mod target;
 
 use std::error::Error;
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use fs_migrate::MigrateError;
 use ntfs_core::FileReader;
 use ntfs_ops::{FileTime, InspectTarget};
 
@@ -22,8 +25,11 @@ use crate::target::TargetFs;
 const OK: u8 = 0;
 /// Warnings, or a salvage that left something out.
 const WARNINGS: u8 = 1;
+/// The volume is damaged, or a step of a conversion stopped once it had begun to write,
+/// and left the volume between what it was and what it was to be.
 const CORRUPTION: u8 = 2;
-/// The command line or the device is not something `fst` can work with.
+/// The command line or the device is not something `fst` can work with. Nothing was
+/// written.
 const REFUSED: u8 = 3;
 
 #[derive(Parser)]
@@ -113,17 +119,44 @@ enum Command {
     },
 }
 
-/// The steps of a conversion, of which only the one that writes nothing exists so far.
+/// The steps of a conversion. All but the first write to the volume.
 #[derive(Subcommand)]
 enum Migrate {
     /// Work out what a conversion would do and cost, without writing a byte
     Plan(Plan),
+    /// Convert a volume, and leave the result on probation
+    Run(Run),
+    /// Bring back the volume that was converted, while its probation lasts
+    Rollback(Volume),
+    /// Settle a conversion or a rollback that was interrupted
+    Recover {
+        #[command(flatten)]
+        volume: Volume,
+        /// Which way to take the volume, instead of going by what block 0 holds
+        #[arg(long, value_enum, default_value_t = Way::Auto)]
+        direction: Way,
+    },
+    /// End the probation: free what only the old filesystem needed, and add a journal
+    Finalize {
+        #[command(flatten)]
+        volume: Volume,
+        /// Give the directories hash trees, which makes large ones fast to search
+        #[arg(long)]
+        htree: bool,
+    },
 }
 
 #[derive(Args)]
 struct Plan {
     #[command(flatten)]
     source: Source,
+    #[command(flatten)]
+    conversion: Conversion,
+}
+
+/// What a conversion is to make of a volume.
+#[derive(Args)]
+struct Conversion {
     /// Filesystem to convert to
     #[arg(long, value_enum, value_name = "FS", default_value_t = TargetFs::Ext4)]
     to: TargetFs,
@@ -150,6 +183,49 @@ struct Plan {
     map_bad_blocks: bool,
 }
 
+/// A volume that a step of a conversion writes to.
+#[derive(Args)]
+struct Volume {
+    /// Block device, which takes root, or image file
+    device: PathBuf,
+    /// Where the copy of the undo record on this machine is, instead of in /var/lib/fst
+    #[arg(long, value_name = "FILE")]
+    undo_file: Option<PathBuf>,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct Run {
+    #[command(flatten)]
+    volume: Volume,
+    /// Filesystem on the device, instead of detecting it
+    #[arg(long, value_enum, value_name = "FS")]
+    from: Option<SourceFs>,
+    #[command(flatten)]
+    conversion: Conversion,
+    /// Keep the undo record on the volume alone, and no copy of it on this machine
+    #[arg(long, conflicts_with = "undo_file")]
+    no_external_undo: bool,
+    /// Accept that --no-external-undo leaves a damaged volume without a way back
+    #[arg(long)]
+    i_understand: bool,
+    /// Compare the contents of every file before the commit, not of a sample
+    #[arg(long)]
+    verify_full: bool,
+    /// Leave the type of the partition as it is in the partition table
+    #[arg(long)]
+    no_part_type: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Way {
+    Auto,
+    Rollback,
+    RollForward,
+}
+
 fn umask(text: &str) -> Result<u16, &'static str> {
     let mask = u16::from_str_radix(text, 8).ok();
     mask.filter(|&mask| mask <= 0o777)
@@ -163,16 +239,37 @@ enum EntryType {
 }
 
 impl Command {
-    fn source(&self) -> &Source {
+    /// What the command reads, unless it is a step of a conversion that writes.
+    fn source(&self) -> Option<&Source> {
         match self {
-            Self::Info(source) | Self::Audit(source) => source,
+            Self::Info(source) | Self::Audit(source) => Some(source),
             Self::Find { source, .. }
             | Self::Du { source, .. }
             | Self::Inspect { source, .. }
-            | Self::Salvage { source, .. } => source,
+            | Self::Salvage { source, .. } => Some(source),
             Self::Migrate {
                 step: Migrate::Plan(plan),
-            } => &plan.source,
+            } => Some(&plan.source),
+            Self::Migrate { .. } => None,
+        }
+    }
+
+    fn device(&self) -> &Path {
+        match self {
+            Self::Migrate { step } => step.device(),
+            _ => &self.source().expect("only a conversion writes").device,
+        }
+    }
+}
+
+impl Migrate {
+    fn device(&self) -> &Path {
+        match self {
+            Self::Plan(plan) => &plan.source.device,
+            Self::Run(run) => &run.volume.device,
+            Self::Rollback(volume)
+            | Self::Recover { volume, .. }
+            | Self::Finalize { volume, .. } => &volume.device,
         }
     }
 }
@@ -198,22 +295,31 @@ fn main() -> ExitCode {
             if failure == Some(io::ErrorKind::BrokenPipe) {
                 return ExitCode::from(OK);
             }
-            eprintln!("fst: {}: {error}", cli.command.source().device.display());
-            ExitCode::from(REFUSED)
+            eprintln!("fst: {}: {error}", cli.command.device().display());
+            // A commit, a rollback or a finalization that stopped is no refusal: the volume
+            // was written to, and is not known to be what it was or what it was to be.
+            let interrupted = error.downcast_ref::<MigrateError>();
+            let interrupted = matches!(interrupted, Some(MigrateError::Interrupted { .. }));
+            ExitCode::from(if interrupted { CORRUPTION } else { REFUSED })
         }
     }
 }
 
 fn run(command: &Command) -> Result<u8, Box<dyn Error>> {
-    let source = command.source();
-    let reader = FileReader::open(&source.device)?;
-    let fs = match source.from {
-        Some(fs) => fs,
-        None => SourceFs::detect(&reader)?,
-    };
     let mut out = BufWriter::new(io::stdout().lock());
-    let code = match fs {
-        SourceFs::Ntfs => ntfs::run(&reader, command, &mut out)?,
+    let code = match (command, command.source()) {
+        (Command::Migrate { step }, None) => migrate::run(step, &mut out)?,
+        (_, source) => {
+            let source = source.expect("only a conversion writes");
+            let reader = FileReader::open(&source.device)?;
+            let fs = match source.from {
+                Some(fs) => fs,
+                None => SourceFs::detect(&reader)?,
+            };
+            match fs {
+                SourceFs::Ntfs => ntfs::run(&reader, command, source, &mut out)?,
+            }
+        }
     };
     out.flush()?;
     Ok(code)

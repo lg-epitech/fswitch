@@ -77,12 +77,16 @@ fs-tools/
 │   │   ├── extent.rs  # Bottom-up extent trees (split >32,768 blocks, UNWRITTEN past VDL)
 │   │   └── dir.rs     # Linear directory blocks + metadata_csum tail, hard links, fast symlinks
 │   ├── fs-migrate/    # Linux storage orchestration (O_EXCL, write-guard, dm-linear, commit)
+│   │   ├── device.rs  # BlockDevice/OsDevice (root, mountinfo, O_EXCL), disk guardrails, CommitShield
 │   │   ├── guard.rs   # 50-LOC runtime write-guard: enforces writes ⊆ (NTFS_free \ H), no discard
 │   │   ├── preview.rs # R/O dm-linear assembly, e2fsck -fn, blkid/wipefs, dumpe2fs, FIEMAP/BLAKE3
 │   │   ├── undo.rs    # Dual-copy CRC32C undo/redo record (host file + FST_UNDO_V1 on-disk)
+│   │   ├── part.rs    # GPT/MBR partition-type change, worked out as writes before the commit
+│   │   ├── seal.rs    # Mount-free reader of the synthesized ext4 + DIP seal verification
 │   │   ├── commit.rs  # 5-step ordered barrier, partition-type update, recover, rollback, finalize
+│   │   ├── sys.rs     # The crate's only `unsafe`: geteuid, sigprocmask, mlock, FIEMAP
 │   │   └── snapshot.rs# (v2) Optional dm-snapshot + snapshot-merge (--probation=snapshot)
-│   └── fst/           # Single static CLI binary (exit codes: 0 ok, 1 warn, 2 corrupt, 3 refused)
+│   └── fst/           # Single static CLI binary (exit codes: 0 ok, 1 warn, 2 corrupt or commit, rollback or finalize interrupted, 3 refused with zero writes)
 └── testkit/           # (dev-only) mkntfs/Windows fixtures, corruption injector, dm-log-writes harness
 ```
 
@@ -174,7 +178,7 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 
 ### 5.4 Strict Preflight & Refusal Policy (`v1`)
 
-`fst migrate plan` and `fst convert` **hard-refuse** (exit code `3`, actionable diagnostic, zero writes) on any unproven condition:
+`fst migrate plan` and `fst migrate run` **hard-refuse** (exit code `3`, actionable diagnostic, zero writes) on any unproven condition:
 
 - Device mounted anywhere or unable to acquire `O_RDWR | O_EXCL` (checked via `/proc/self/mountinfo` + exclusive open).
 - Dirty `$Volume` flag, unclean/unreplayed `$LogFile` restart area (`RSTR`), or scheduled `chkdsk` *(remedy: clean mount/unmount on `ntfs3` or Windows `chkdsk`; `$LogFile` replay in Rust is a non-goal)*.
@@ -216,16 +220,21 @@ PREFLIGHT (RO) ─▶ PLANNED (fingerprint) ─▶ STAGED (NTFS_free \ H only, f
       ─▶ GDT_WRITTEN (write blocks 1..GDT_END, fsync)
       ─▶ COMMITTED / DIP (single 4 KiB write to Block 0 [zero 0..1023, SB at 1024], fsync;
                           wipe verified backup VBR at VBR.total_sectors*bps, fsync;
-                          update GPT/MBR partition type to Linux 0x83/0FC63DAF)
+                          update GPT/MBR partition type to Linux 0x83/0FC63DAF:
+                          backup GPT, fsync, then primary GPT, fsync)
+      ─▶ FINALIZING (both undo copies marked, fsync; only then zero EOF tails)
       ─▶ FINALIZED (chattr -i, unlink /.fst/ntfs-anchor, tune2fs -O has_journal, opt e2fsck -fD)
 ```
 
-- **Dual Undo Storage (Mandatory):** Before `GDT_WRITTEN`, the CRC32C-verified undo/redo record (full aligned before- and after-images of $H$, verified backup VBR location & bytes, partition-type entry, and volume UUID) is persisted to **both** an external host file (`/var/lib/fst/<ntfs-serial>/undo.bin`; same-device-only refused without `--i-understand`) **and** a magic-tagged `FST_UNDO_V1` on-disk copy in the blocks of the immutable file `/.fst/undo`, which the plan reserves in NTFS free space and staging fills with zeroes (`2 + 2 × |H|` blocks: the record's header, the boot sector, and both images of $H$).
-- **Crash Recovery (`fst recover <dev>`):** Never relies on `blkid` (guards against torn 4 KiB writes on 512e disks). Inspects the undo record and Block 0's ext4 UUID:
+- **Dual Undo Storage (Mandatory):** Before `GDT_WRITTEN`, the CRC32C-verified undo/redo record (full aligned before- and after-images of $H$, verified backup VBR location & bytes, partition-type entry, and volume UUID) is persisted to **both** an external host file (`/var/lib/fst/<ntfs-serial>/undo.bin`; same-device-only refused without `--i-understand`) **and** a magic-tagged `FST_UNDO_V1` on-disk copy in the blocks of the immutable file `/.fst/undo`, which the plan reserves in NTFS free space and staging fills with zeroes (`2 + 2 × |H|` blocks: the record's header, the boot sector, and both images of $H$). The host file is created exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0600`): an existing file, a symlink, or the volume itself under another name is refused before staging.
+- **Dual-Copy Reconciliation:** Every lookup reads **both** copies, requires them to describe one conversion (ext4 UUID + NTFS fingerprint), and takes the state that is furthest along — `Finalizing > RollingBack > Committed > Armed` — so a stale host file never reverses what the volume says has begun. Every state change is written to each copy that can be reached. The on-volume copy counts only where `/.fst/undo` (allocated, immutable, extents equal to the record's own location) leads to it on a filesystem that mounts; a volume that is NTFS or between the two is scanned, and a record found there must lie in NTFS free space.
+- **Crash Recovery (`fst migrate recover <dev>`):** Never relies on `blkid` (guards against torn 4 KiB writes on 512e disks). Inspects the undo record and Block 0's ext4 UUID:
   - Crash before `GDT_WRITTEN` → clean abort, NTFS untouched.
   - Crash during `GDT_WRITTEN` / Block 0 / backup VBR wipe → deterministically **rolls back** to bit-exact NTFS or **rolls forward** to verified ext4.
-- **O(1) Dual-Index Rollback (`fst rollback <dev>`):** While in `COMMITTED / DIP`, verifies that `/.fst/ntfs-anchor` extents are untouched and every migrated inode still holds `EXT4_IMMUTABLE_FL` with `ctime <= commit_ts` and unchanged extents. If intact, restores $H$, the backup VBR, and the partition type from the undo record in milliseconds — returning the **bit-exact pre-commit NTFS volume**. If any seal was broken (e.g., manual `chattr -i` + write), refuses rather than corrupting NTFS. *(Any new files created during probation are discarded on rollback.)*
-- **Finalization (`fst migrate finalize <dev>`):** Removes `EXT4_IMMUTABLE_FL`, zeroes in place the bytes past EOF in the last block of every file that was mapped zero-copy (§5.3), unlinks `/.fst/ntfs-anchor` (reclaiming `$MFT` + anchor space), runs `tune2fs -O has_journal` (and optional `e2fsck -fD` for HTree directories), and prints the recommended `/etc/fstab` line. From this point forward, the volume is a standard journaled Linux ext4 partition with no return to NTFS.
+  - Crash between the backup and primary GPT writes → the split pair (one copy per type, either with a stale entry checksum) is settled to the direction's type; the undo record is kept until the partition type is restored.
+  - Read errors propagate; "untouched" is only reported for a volume that parses as NTFS and still has its backup boot sector. A finalized filesystem is refused outright.
+- **O(1) Dual-Index Rollback (`fst migrate rollback <dev>`):** While in `COMMITTED / DIP`, verifies that `/.fst/ntfs-anchor` extents are untouched and every migrated inode still holds `EXT4_IMMUTABLE_FL` with `ctime <= commit_ts` and unchanged extents. If intact, restores $H$, the backup VBR, and the partition type from the undo record in milliseconds — returning the **bit-exact pre-commit NTFS volume**. If any seal was broken (e.g., manual `chattr -i` + write), refuses rather than corrupting NTFS. *(Any new files created during probation are discarded on rollback.)*
+- **Finalization (`fst migrate finalize <dev>`):** Requires positive probation identity (superblock + group descriptor checksums, no journal, `/.fst` leading to the sealed anchor and undo inodes, and an undo record in `Committed` or `Finalizing`), then persists `Finalizing` to both undo copies **before** the first write. Zeroes in place the bytes past EOF in the last block of every file that was mapped zero-copy (§5.3), each checked to be a data block; removes `EXT4_IMMUTABLE_FL` and unlinks `/.fst` (reclaiming `$MFT` + anchor space) with the device still held `O_EXCL`; runs `tune2fs -O has_journal` (and optional `e2fsck -fD` for HTree directories, after releasing the claim and re-checking mounts), and prints the recommended `/etc/fstab` line. An interrupted finalize is resumed by running it again; rollback is refused from `Finalizing` on. From this point forward, the volume is a standard journaled Linux ext4 partition with no return to NTFS.
 
 ---
 

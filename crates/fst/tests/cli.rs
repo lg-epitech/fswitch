@@ -1,8 +1,9 @@
 //! The `fst` binary from the outside: what it prints and what it exits with.
 
-use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::{env, fs};
 
 use ntfs_core::{AttrType, MemReader};
 use serde_json::Value;
@@ -538,4 +539,277 @@ fn refuses_to_plan_for_what_a_conversion_cannot_carry_over() {
     let (code, stdout, stderr) = fst(&["migrate", "plan", image.to_str().unwrap()]);
     assert_eq!((code, stdout.as_str()), (CORRUPTION, ""));
     assert!(stderr.contains("cannot bootstrap $MFT"), "{stderr}");
+}
+
+#[test]
+fn converts_a_volume_there_and_back_and_to_the_end() {
+    let (path, undo) = (scratch("cli-migrate.img"), scratch("cli-migrate.undo"));
+    let _ = fs::remove_file(&undo);
+    let fixture = populated(&path);
+    let (image, undo_file) = (path.to_str().unwrap(), undo.to_str().unwrap());
+    let kind = || {
+        let mut probe = Command::new("blkid");
+        let probe = probe.args(["-p", "-o", "value", "-s", "TYPE", image]);
+        String::from_utf8(probe.output().unwrap().stdout).unwrap()
+    };
+    let step = |step: &str, flags: &[&str]| {
+        let args = ["migrate", step, image, "--undo-file", undo_file];
+        fst(&[&args, flags].concat())
+    };
+
+    // What a plan refuses is refused the same way, and so is doing without the undo file
+    // for no better reason than not having asked for one. Neither writes a byte.
+    let (code, stdout, _) = step("run", &["--json"]);
+    let report = json(&stdout);
+    assert_eq!((code, &report["eligible"]), (REFUSED, &json("false")));
+    assert_eq!(report["refusals"][0]["blocker"], "alternate_stream");
+    let (code, _, stderr) = fst(&["migrate", "run", image, "--drop-ads", "--no-external-undo"]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("--i-understand"), "{stderr}");
+    assert!(fs::read(&path).unwrap() == fixture.volume.0);
+    assert!(!undo.exists());
+
+    let (code, stdout, stderr) = step("run", &["--drop-ads", "--verify-full", "--json"]);
+    assert_eq!(code, OK, "{stderr}");
+    let report = json(&stdout);
+    assert_eq!(report["undo_file"], undo_file);
+    assert_eq!(report["partition"], json("null"));
+    assert_eq!(report["budget"]["bytes_relocated"], 3 * 4096);
+    assert!(report["timings"]["commit_ms"].is_u64(), "{stdout}");
+    assert_eq!(report["next_steps"].as_array().unwrap().len(), 4);
+    assert_eq!(kind(), "ext4\n");
+
+    // Nothing was interrupted, so there is nothing to settle, either way.
+    let (code, stdout, _) = step("recover", &["--json"]);
+    let report = json(&stdout);
+    assert_eq!(
+        (code, &report["outcome"]),
+        (OK, &json("\"rolled_forward\""))
+    );
+    assert_eq!(report["undo"]["file"], undo_file);
+    let (code, stdout, stderr) = step("rollback", &[]);
+    assert_eq!(code, OK, "{stderr}");
+    let lines = format!(
+        "the undo record was found in {undo_file}\nrolled back: the volume is NTFS again, as \
+         it was before the commit\n"
+    );
+    assert_eq!(stdout, lines);
+    assert_eq!(kind(), "ntfs\n");
+    let (code, stdout, _) = fst(&["audit", image]);
+    assert_eq!(code, OK, "{stdout}");
+    // The undo file went with the rollback. Naming it all the same is worth a warning, and
+    // no more: a volume that no commit ever began on needs none. Every step names the
+    // file, so that none looks where this machine keeps the undo files of its own volumes.
+    let (code, stdout, _) = step("recover", &["--direction", "rollback"]);
+    assert_eq!(code, WARNINGS);
+    assert!(stdout.starts_with("warning    "), "{stdout}");
+    assert!(
+        stdout.ends_with("\nuntouched: no commit had begun, and the volume is NTFS as it was\n"),
+        "{stdout}"
+    );
+    let (code, _, stderr) = step("rollback", &[]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("no undo record was found"), "{stderr}");
+
+    // Once more, and this time to the end, from where there is no way back.
+    let (code, stdout, stderr) = step("run", &["--drop-ads"]);
+    assert_eq!(code, OK, "{stderr}");
+    assert!(
+        stdout.ends_with("\nconverted to ext4, on probation\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\nUndo file          "), "{stdout}");
+    // Finalizing stops once the journal is there, for want of an `e2fsck` to check the
+    // result with: where `fst` looks for its tools, there is none. That is no refusal, as
+    // the volume was written to, and the file on the host is still there to say what was
+    // under way.
+    let tools = scratch("cli-migrate.tools");
+    let _ = fs::remove_dir_all(&tools);
+    fs::create_dir(&tools).unwrap();
+    let path = env::var_os("PATH").unwrap();
+    for tool in ["debugfs", "tune2fs"] {
+        let mut found = env::split_paths(&path).map(|dir| dir.join(tool));
+        let found = found.find(|tool| tool.exists()).unwrap();
+        symlink(found, tools.join(tool)).unwrap();
+    }
+    let mut stopped = Command::new(env!("CARGO_BIN_EXE_fst"));
+    let stopped = stopped.args(["migrate", "finalize", image, "--undo-file", undo_file]);
+    let stopped = stopped.env("PATH", &tools).output().unwrap();
+    let stderr = String::from_utf8(stopped.stderr).unwrap();
+    assert_eq!(stopped.status.code(), Some(CORRUPTION), "{stderr}");
+    assert!(
+        stderr.contains("stopped while checking the filesystem"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`fst migrate finalize`") && undo.exists(),
+        "{stderr}"
+    );
+    let features = || {
+        let mut summary = Command::new("dumpe2fs");
+        let summary = summary.args(["-h", image]).output().unwrap().stdout;
+        let summary = String::from_utf8(summary).unwrap();
+        let features = summary
+            .lines()
+            .find(|line| line.starts_with("Filesystem features:"));
+        features.unwrap().to_string()
+    };
+    assert!(features().contains("has_journal") && !features().contains("dir_index"));
+    // Doing it once more takes it up from there: the directories get the hash trees that
+    // are asked for this time, the result is checked, and the file goes.
+    let (code, stdout, stderr) = step("finalize", &["--htree", "--json"]);
+    assert_eq!(code, OK, "{stderr}");
+    assert!(features().contains("dir_index") && !undo.exists());
+    let report = json(&stdout);
+    let fstab = report["fstab"].as_str().unwrap();
+    let line = format!(
+        "UUID={} /mnt/fst_test ext4 defaults,noatime 0 2",
+        report["uuid"].as_str().unwrap()
+    );
+    assert_eq!(fstab, line);
+    let check = Command::new("e2fsck")
+        .args(["-fn", image])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0));
+    for (path, contents) in fixture.files.iter().filter(|(path, _)| !path.contains(':')) {
+        let read = Command::new("debugfs")
+            .args(["-R", &format!("cat {path}"), image])
+            .output();
+        assert!(read.unwrap().stdout == *contents, "{path}");
+    }
+    let (code, _, stderr) = step("rollback", &[]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("no undo record"), "{stderr}");
+    let (code, _, stderr) = step("finalize", &[]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("finalized already"), "{stderr}");
+}
+
+#[test]
+fn finalizing_without_an_undo_file_is_taken_up_again_by_the_record_on_the_volume() {
+    let tools = scratch("cli-resume.tools");
+    let _ = fs::remove_dir_all(&tools);
+    fs::create_dir(&tools).unwrap();
+    let path = env::var_os("PATH").unwrap();
+    let real = |tool: &str| {
+        let mut found = env::split_paths(&path).map(|dir| dir.join(tool));
+        found.find(|tool| tool.exists()).unwrap()
+    };
+    let stat = |image: &str, request: &str| {
+        let mut stat = Command::new("debugfs");
+        let stat = stat.args(["-R", request, image]).output().unwrap();
+        String::from_utf8(stat.stdout).unwrap()
+    };
+    let features = |image: &str| {
+        let mut summary = Command::new("dumpe2fs");
+        let summary = summary.args(["-h", image]).output().unwrap().stdout;
+        let summary = String::from_utf8(summary).unwrap();
+        let features = summary
+            .lines()
+            .find(|line| line.starts_with("Filesystem features:"));
+        features.unwrap().to_string()
+    };
+
+    // Finalizing stops twice at most: for want of a `tune2fs` to add the journal with, and,
+    // on the second volume, once more behind a `tune2fs` that takes `debugfs` away as it
+    // goes, before `/.fst` is removed. No file on the host says what was under way.
+    for (name, twice) in [("cli-resume.img", false), ("cli-resume-journal.img", true)] {
+        let path = scratch(name);
+        let fixture = populated(&path);
+        let image = path.to_str().unwrap();
+        let flags = ["--drop-ads", "--no-external-undo", "--i-understand"];
+        let (code, _, stderr) = fst(&[&["migrate", "run", image], &flags[..]].concat());
+        assert_eq!(code, OK, "{stderr}");
+        let stopped = |step: &str| {
+            let mut stopped = Command::new(env!("CARGO_BIN_EXE_fst"));
+            let stopped = stopped.args(["migrate", "finalize", image]);
+            let stopped = stopped.env("PATH", &tools).output().unwrap();
+            let stderr = String::from_utf8(stopped.stderr).unwrap();
+            assert_eq!(stopped.status.code(), Some(CORRUPTION), "{stderr}");
+            assert!(stderr.contains(step), "{stderr}");
+            assert!(stderr.contains("`fst migrate finalize`"), "{stderr}");
+        };
+
+        let _ = fs::remove_file(tools.join("tune2fs"));
+        let _ = fs::remove_file(tools.join("debugfs"));
+        symlink(real("debugfs"), tools.join("debugfs")).unwrap();
+        stopped("stopped while adding the journal");
+        // The files are unsealed and the anchor is gone. The record is where it was, and
+        // is what the next attempt goes by.
+        assert!(!features(image).contains("has_journal"));
+        assert!(stat(image, "stat /big.bin").contains("Flags: 0x80000\n"));
+        assert_eq!(stat(image, "ls -p /.fst").matches("/undo/").count(), 1);
+        assert!(!stat(image, "ls -p /.fst").contains("/ntfs-anchor/"));
+        if twice {
+            let script = format!(
+                "#!/bin/sh\n{} \"$@\" || exit\n{} {}\n",
+                real("tune2fs").display(),
+                real("rm").display(),
+                tools.join("debugfs").display()
+            );
+            fs::write(tools.join("tune2fs"), script).unwrap();
+            let run = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(tools.join("tune2fs"), run).unwrap();
+            stopped("stopped while removing the undo record");
+            assert!(features(image).contains("has_journal"));
+            assert_eq!(stat(image, "ls -p /.fst").matches("/undo/").count(), 1);
+            // A filesystem with a journal is none to take back, whatever it still holds.
+            for step in ["rollback", "recover"] {
+                let (code, _, stderr) = fst(&["migrate", step, image]);
+                assert_eq!(code, REFUSED, "{stderr}");
+            }
+        }
+
+        let (code, stdout, stderr) = fst(&["migrate", "finalize", image]);
+        assert_eq!(code, OK, "{stdout}{stderr}");
+        assert!(
+            stdout.ends_with(
+                "\nfinalized: the volume is ext4 with a journal, and there is no way back\n"
+            ),
+            "{stdout}"
+        );
+        assert!(features(image).contains("has_journal"));
+        assert!(!stat(image, "ls -p /").contains("/.fst/"));
+        let check = Command::new("e2fsck")
+            .args(["-fn", image])
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&check.stdout);
+        assert_eq!(check.status.code(), Some(0), "{report}");
+        for (path, contents) in fixture.files.iter().filter(|(path, _)| !path.contains(':')) {
+            let read = Command::new("debugfs")
+                .args(["-R", &format!("cat {path}"), image])
+                .output();
+            assert!(read.unwrap().stdout == *contents, "{path}");
+        }
+        let (code, _, stderr) = fst(&["migrate", "finalize", image]);
+        assert_eq!(code, REFUSED);
+        assert!(stderr.contains("finalized already"), "{stderr}");
+    }
+}
+
+#[test]
+fn finalizing_with_a_warning_exits_with_1() {
+    let (path, undo) = (scratch("cli-warned.img"), scratch("cli-warned.undo"));
+    let _ = fs::remove_file(&undo);
+    populated(&path);
+    let image = path.to_str().unwrap();
+    let flags = ["--drop-ads", "--no-external-undo", "--i-understand"];
+    let (code, _, stderr) = fst(&[&["migrate", "run", image], &flags[..]].concat());
+    assert_eq!(code, OK, "{stderr}");
+    // A file that is named and is not there is worth a warning. The record on the volume
+    // does, and the volume is finalized: with a warning, as a rollback of it would be.
+    let named = ["--undo-file", undo.to_str().unwrap()];
+    let (code, stdout, stderr) = fst(&[&["migrate", "finalize", image], &named[..]].concat());
+    assert_eq!(code, WARNINGS, "{stdout}{stderr}");
+    assert!(stdout.starts_with("warning    "), "{stdout}");
+    assert!(
+        stdout.ends_with(
+            "\nfinalized: the volume is ext4 with a journal, and there is no way back\n"
+        ),
+        "{stdout}"
+    );
+    let (code, stdout, _) = fst(&["migrate", "finalize", image, "--json"]);
+    assert_eq!((code, stdout.as_str()), (REFUSED, ""));
 }

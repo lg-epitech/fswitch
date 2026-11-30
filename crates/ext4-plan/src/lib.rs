@@ -309,6 +309,15 @@ pub struct Times {
     pub created: Timestamp,
 }
 
+/// Every block that NTFS has allocated on the volume, as [`Ext4Plan::ntfs_allocated`] has
+/// them: what `$Bitmap` or any run of any stream claims. `None` if `$Bitmap` could not be read.
+///
+/// A plan is not needed for it, so that what a conversion sealed can be held against the
+/// volume as it is long after the plan is gone.
+pub fn ntfs_allocated(model: &VolumeModel) -> Option<Vec<Range<u64>>> {
+    Some(place::allocated(model, model.bitmap.as_ref()?))
+}
+
 /// Lays an ext4 filesystem out over the volume, or says why none can be.
 ///
 /// `audit` and `index` must have been built from `model`. Every refusal that can be told

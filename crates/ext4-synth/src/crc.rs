@@ -21,9 +21,9 @@ const TABLE: [u32; 256] = {
     table
 };
 
-/// Carries the checksum `crc` on over `data`, the way ext4 chains its checksums: nothing is
-/// inverted on the way in or out.
-pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
+/// Carries the CRC32C `crc` on over `data`, the way ext4 chains its checksums: nothing is
+/// inverted on the way in or out, and a checksum starts from `!0`.
+pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
     let step = |crc: u32, &byte: &u8| TABLE[usize::from(crc as u8 ^ byte)] ^ crc >> 8;
     data.iter().fold(crc, step)
 }
