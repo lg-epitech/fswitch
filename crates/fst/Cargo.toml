@@ -8,6 +8,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 # The package is not named after its binary: crates.io has an `fst` already.

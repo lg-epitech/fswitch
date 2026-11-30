@@ -1,5 +1,81 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# fs-tools
+# fs-tools (`fst`)
 
-Created in [T3 Code](https://t3.codes).
+Linux command-line tools for NTFS volumes. Inspect, audit, search, measure, and salvage files directly from a block device or image without mounting it, or convert an NTFS partition to ext4 in place with rollback.
+
+## Install
+
+Requires Rust 1.88 or newer:
+
+```sh
+cargo install --git https://github.com/lg-epitech/fs-tools
+```
+
+Or build from a local clone:
+
+```sh
+git clone https://github.com/lg-epitech/fs-tools
+cd fs-tools
+cargo build --release
+# binary at ./target/release/fst
+```
+
+The read-only commands have no runtime dependencies. `fst migrate` uses standard Linux tools that are usually already installed: `e2fsck`, `debugfs`, and `tune2fs` (`e2fsprogs`), plus `blkid` and `wipefs` (`util-linux`).
+
+## Read-only NTFS commands
+
+None of these commands write to the volume or require mounting it. Block devices usually need `sudo`; image files do not.
+
+```sh
+fst info /dev/nvme0n1p3
+fst audit /dev/nvme0n1p3
+fst find /dev/nvme0n1p3 --ext mp4 --type file
+fst du /dev/nvme0n1p3 --max-depth 2
+fst inspect /dev/nvme0n1p3 /Users/alice/notes.txt
+fst salvage /dev/nvme0n1p3 --out ./recovered --skip-bad-sectors
+```
+
+Every command supports `--json`. Exit codes are `0` (ok), `1` (warnings), `2` (corruption or interrupted run), and `3` (refused).
+
+## Converting NTFS to ext4 in place
+
+Conversions leave your file data where it sits and enter a probation state where migrated files stay read-only so you can check the result and still roll back to NTFS.
+
+```sh
+# 1. Dry run (writes nothing)
+sudo fst migrate plan /dev/nvme0n1p3
+
+# 2. Convert and enter probation
+sudo fst migrate run /dev/nvme0n1p3
+
+# 3. Mount and verify your files
+sudo mount -o ro /dev/nvme0n1p3 /mnt
+
+# 4a. Keep ext4 (unseals files, frees old NTFS space, adds journal)
+sudo umount /mnt
+sudo fst migrate finalize /dev/nvme0n1p3
+
+# 4b. Or roll back to NTFS (only while still on probation)
+sudo umount /mnt
+sudo fst migrate rollback /dev/nvme0n1p3
+```
+
+If power drops or a run stops partway through, settle it with:
+
+```sh
+sudo fst migrate recover /dev/nvme0n1p3
+```
+
+Windows browser downloads often carry `Zone.Identifier` alternate data streams. Pass `--drop-zone-identifier` (or `--drop-ads` to drop all alternate data streams) to `plan` and `run` if they block conversion. Pass `--htree` to `finalize` if you have very large directories.
+
+## Before migrating
+
+- Back up anything you cannot afford to lose.
+- Unmount the partition first. If Windows uses it, turn off Fast Startup and shut down cleanly (not hibernate).
+- Compressed, EFS-encrypted, sparse, and BitLocker volumes are refused up front before anything is written.
+- If you want Btrfs instead of ext4, see [ntfs2btrfs](https://github.com/maharmstone/ntfs2btrfs).
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
