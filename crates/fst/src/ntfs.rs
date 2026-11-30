@@ -22,9 +22,13 @@ pub(crate) fn run(
     let model = match VolumeModel::open(reader) {
         Ok(model) => model,
         // To an audit, a volume too damaged to open is a finding and not a refusal.
-        Err(error @ (NtfsError::MftBootstrap(_) | NtfsError::Boot(BootError::Invalid { .. })))
-            if matches!(command, Command::Audit(_)) =>
-        {
+        Err(
+            error @ (NtfsError::Boot(BootError::Invalid { .. } | BootError::BeyondDevice { .. })
+            | NtfsError::MftBootstrap(_)
+            | NtfsError::OutOfVolume { .. }
+            | NtfsError::Unmapped { .. }
+            | NtfsError::TooLarge(_)),
+        ) if matches!(command, Command::Audit(_)) => {
             eprintln!("fst: {}: {error}", source.device.display());
             return Ok(CORRUPTION);
         }

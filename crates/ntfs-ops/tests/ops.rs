@@ -14,10 +14,10 @@ use ntfs_ops::{
     salvage,
 };
 use testkit::{
-    BadSectors, CLUSTER, LABEL, Populated, ROOT, cloud, directory_record, file_name, file_record,
-    file_ref, first_run, index_root, install, mark_bad, mkntfs, named, non_resident, ntfscp, open,
-    pattern, put, record_offset, resident, small_file, standard_information, stream_offset,
-    symlink, tool, utf16, write,
+    BadSectors, CLUSTER, LABEL, Populated, ROOT, attribute_offset, cloud, compressed,
+    directory_record, file_name, file_record, file_ref, first_run, index_root, install, mark_bad,
+    mkntfs, named, non_resident, ntfscp, open, pattern, put, record_offset, resident, small_file,
+    standard_information, stream_offset, symlink, tool, utf16, write,
 };
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -310,11 +310,11 @@ fn salvage_reproduces_every_file() {
 fn salvage_leaves_holes_and_unwritten_tails_as_zeroes() {
     let (mut volume, _) = populated();
     let model = open(&volume);
-    // Five free clusters full of stale bytes. The file lies in the first and, behind a hole of
-    // two clusters, in the last two, of which only ten bytes were ever written.
+    // Free clusters full of stale bytes. The file lies in the first and, behind a hole of two
+    // clusters, in the next two, of which only ten bytes were ever written.
     let free = model.bitmap.as_ref().unwrap().free_extents().last();
     let free = free.unwrap().start;
-    let stale = pattern(4, 5 * CLUSTER);
+    let stale = pattern(4, 18 * CLUSTER);
     write(&mut volume, free as usize * CLUSTER, &stale);
     let (size, valid) = (5 * CLUSTER - 100, 3 * CLUSTER + 10);
     let runs = [(Some(free), 1), (None, 2), (Some(free + 3), 2)];
@@ -331,6 +331,16 @@ fn salvage_leaves_holes_and_unwritten_tails_as_zeroes() {
         non_resident(0x80, &[(Some(free), 1)], size as u64, size as u64),
     ];
     install(&mut volume, &model, &file_record(20, 0, &attributes));
+    // A compressed file of two units, whose runs end two clusters into the second. Sixteen
+    // clusters are a unit stored as it is; two with nothing behind them may as well be LZNT1.
+    let unit = 16 * CLUSTER;
+    let runs = [(Some(free), 16), (Some(free + 16), 2)];
+    let attributes = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "packed.bin"),
+        compressed(non_resident(0x80, &runs, 2 * unit as u64, 2 * unit as u64)),
+    ];
+    install(&mut volume, &model, &file_record(21, 0, &attributes));
 
     let (report, extracted) = extract(&volume, "ops-holes", false);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
@@ -342,12 +352,19 @@ fn salvage_leaves_holes_and_unwritten_tails_as_zeroes() {
     // Zeroes that stand for a hole are the file's own. Those that stand for clusters that
     // nothing locates are on record.
     assert!(extracted["cut.bin"] == cut);
-    let unmapped = BadRange {
-        path: "/cut.bin".into(),
-        offset: CLUSTER as u64,
-        len: (size - CLUSTER) as u64,
+    // So are those that stand for all of a unit that is not all there.
+    let packed = [&stale[..unit], &vec![0; unit]].concat();
+    assert!(extracted["packed.bin"] == packed);
+    let unmapped = |path: &str, offset: usize, len: usize| BadRange {
+        path: path.into(),
+        offset: offset as u64,
+        len: len as u64,
     };
-    assert_eq!(report.bad_ranges, [unmapped]);
+    let lost = [
+        unmapped("cut.bin", CLUSTER, size - CLUSTER),
+        unmapped("packed.bin", unit, unit),
+    ];
+    assert_eq!(report.bad_ranges, lost);
 }
 
 #[test]
@@ -426,7 +443,7 @@ fn salvage_decompresses_what_ntfs3g_compressed() {
         expected[lost.start as usize..lost.end as usize].fill(0);
         assert!(extracted["packed.bin"] == expected, "{lost:?}");
         let bad_range = BadRange {
-            path: "/packed.bin".into(),
+            path: "packed.bin".into(),
             offset: lost.start,
             len: lost.end - lost.start,
         };
@@ -933,21 +950,38 @@ fn salvages_through_a_corrupt_index() {
 
 #[test]
 fn salvages_a_volume_whose_mft_record_is_lost() {
-    let (mut volume, files) = populated();
-    let record = record_offset(&open(&volume), 0);
-    volume.0[record + 510] ^= 0xFF;
+    let (clean, files) = populated();
+    let model = open(&clean);
+    let records = info(&model).mft_records;
+    let record = record_offset(&model, 0);
+    let data = attribute_offset(&clean, record, 0x80);
+    // Record 0 torn, then whole but for a $DATA that is neither resident nor not, then for one
+    // whose sizes are far beyond its runs: the bits to flip, and how many reports that makes.
+    // The bootstrap and the mirror check each make one, and the scan one of what it cannot
+    // parse.
+    let cases: [(&[(usize, u8)], u64); 3] = [
+        (&[(record + 510, 0xFF)], 3),
+        (&[(data + 8, 3)], 3),
+        (&[(data + 51, 1), (data + 59, 1)], 2),
+    ];
+    for (flips, reports) in cases {
+        let mut volume = MemReader(clean.0.clone());
+        for &(at, bits) in flips {
+            volume.0[at] ^= bits;
+        }
+        let model = open(&volume);
+        let report = audit(&volume, &model, &PathIndex::build(&model));
+        // $MFTMirr stands in for the record, so that the clusters all still have their owners
+        // and $MFT its size.
+        let summary = report.summary;
+        assert_eq!(summary.corruptions, reports, "{:#?}", report.findings);
+        assert_eq!((summary.unmarked_clusters, summary.leaked_clusters), (0, 0));
+        assert_eq!(info(&model).mft_records, records);
 
-    let model = open(&volume);
-    let report = audit(&volume, &model, &PathIndex::build(&model));
-    // The record that $MFTMirr stood in for, as the bootstrap, the scan and the mirror check
-    // each reported it. The clusters all still have their owners.
-    let summary = report.summary;
-    assert_eq!(summary.corruptions, 3, "{:#?}", report.findings);
-    assert_eq!((summary.unmarked_clusters, summary.leaked_clusters), (0, 0));
-
-    let (report, extracted) = extract(&volume, "ops-mirror", false);
-    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
-    assert_same(&extracted, &files);
+        let (report, extracted) = extract(&volume, "ops-mirror", false);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_same(&extracted, &files);
+    }
 }
 
 #[test]
@@ -970,7 +1004,7 @@ fn rescues_the_clusters_around_a_bad_sector() {
     }
     assert_same(&extracted, &files);
     let bad_range = BadRange {
-        path: "/big.bin".into(),
+        path: "big.bin".into(),
         offset: lost.start as u64,
         len: CLUSTER as u64,
     };

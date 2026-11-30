@@ -98,6 +98,16 @@ pub fn stream_offset(model: &VolumeModel, record: u64, ty: AttrType, name: &str)
     first_run(model, record, ty, name).start as usize * CLUSTER
 }
 
+/// Where in the image the first attribute of type `ty` of the record at `record` starts.
+pub fn attribute_offset(volume: &MemReader, record: usize, ty: u8) -> usize {
+    let field = |at: usize| usize::from(u16::from_le_bytes([volume.0[at], volume.0[at + 1]]));
+    let mut attribute = record + field(record + 20);
+    while volume.0[attribute] != ty {
+        attribute += field(attribute + 4);
+    }
+    attribute
+}
+
 pub fn write(volume: &mut MemReader, offset: usize, bytes: &[u8]) {
     volume.0[offset..offset + bytes.len()].copy_from_slice(bytes);
 }
@@ -195,6 +205,19 @@ pub fn non_resident(ty: u32, runs: &[(Option<u64>, u64)], size: u64, valid: u64)
     put(&mut attribute, 48, size.to_le_bytes());
     put(&mut attribute, 56, valid.to_le_bytes());
     attribute[0x40..0x40 + pairs.len()].copy_from_slice(&pairs);
+    attribute
+}
+
+/// Has a [`non_resident`] attribute be compressed in units of 16 clusters, which gives its
+/// header one more field: the size that it takes up on the volume.
+pub fn compressed(mut attribute: Vec<u8>) -> Vec<u8> {
+    let allocated: [u8; 8] = attribute[40..48].try_into().unwrap();
+    attribute.splice(0x40..0x40, allocated);
+    let len = attribute.len() as u32;
+    put(&mut attribute, 4, len.to_le_bytes());
+    put(&mut attribute, 12, 1u16.to_le_bytes());
+    put(&mut attribute, 32, 0x48u16.to_le_bytes());
+    attribute[34] = 4;
     attribute
 }
 

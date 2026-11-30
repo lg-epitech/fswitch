@@ -16,7 +16,8 @@ blake3 = { version = "1", features = ["pure"] }
 clap = { version = "4", features = ["derive"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# 1.0.100 is the first with `Error::io_error_kind`.
+serde_json = "1.0.100"
 thiserror = "2"
 
 [workspace.lints.rust]

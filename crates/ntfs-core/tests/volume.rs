@@ -1623,6 +1623,28 @@ fn restores_a_lost_system_record_from_the_mirror() {
     assert_eq!(restored.volume_info, clean.volume_info);
     assert_eq!(restored.volume_name.unwrap().to_string(), LABEL);
 
+    // Blank, as a sector that was written over is: the scan takes it for a slot that was never
+    // put to use, as this one always is.
+    let mut blank = fresh();
+    let record = record_offset(&clean, 3);
+    blank.0[record..record + RECORD].fill(0);
+    let restored = open(&blank);
+    assert!(
+        matches!(
+            restored.diagnostics[..],
+            [
+                Diagnostic::MftFromMirror {
+                    record: 3,
+                    error: None
+                },
+                Diagnostic::MftMirrorMismatch { record: 3 }
+            ]
+        ),
+        "{:?}",
+        restored.diagnostics
+    );
+    assert_eq!(restored.volume_info, clean.volume_info);
+
     // A copy that is torn as well stands in for nothing.
     volume.0[clean.boot.mft_mirr_lcn as usize * CLUSTER + 3 * RECORD + 510] ^= 0xFF;
     assert!(open(&volume).file(3).is_none());
@@ -1878,6 +1900,29 @@ fn reads_compressed_stream() {
         matches!(misplaced, Err(Error::CompressionLayout { vcn: 0 })),
         "{misplaced:?}"
     );
+
+    // Unit 0 without the hole behind its two clusters, as runs that were cut short leave it:
+    // nothing tells LZNT1 from data stored as it is any more, so that it reads as neither.
+    let Content::NonResident(mapping) = &data.content else {
+        panic!("resident")
+    };
+    let cut = |size: u64| Stream {
+        content: Content::NonResident(NonResident {
+            runs: mapping.runs[..1].to_vec(),
+            data_size: size,
+            initialized_size: size,
+            ..mapping.clone()
+        }),
+        ..data.clone()
+    };
+    let truncated = read_stream_range(&volume, &model.boot, &cut(UNIT as u64), 0, &mut [0; 512]);
+    assert!(
+        matches!(truncated, Err(Error::Unmapped { vcn: 2 })),
+        "{truncated:?}"
+    );
+    // Clusters that the data ends in are all there is to its last unit, stored as it is.
+    let stored = read_stream(&volume, &model.boot, &cut(5000)).unwrap();
+    assert!(stored == volume.0[3000 * CLUSTER..][..5000]);
 
     // A back-reference reaching before the start of its chunk is an error, not garbage.
     volume.0[3000 * CLUSTER + 6] = 0x2F;

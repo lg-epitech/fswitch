@@ -144,7 +144,8 @@ fn read_run(
 /// Fills `buf` from a compressed stream, one compression unit at a time.
 ///
 /// How a unit is stored shows in its runs: all holes means zeroes, no hole means the data was
-/// incompressible and is stored as is, and clusters followed by holes are LZNT1.
+/// incompressible and is stored as is, and clusters followed by holes are LZNT1. Only the unit
+/// that the valid data ends in may be shorter than the others.
 fn read_compressed(
     reader: &dyn BlockReader,
     boot: &BootSector,
@@ -162,6 +163,7 @@ fn read_compressed(
     let cluster = u64::from(boot.cluster_size);
     let unit_clusters = 1 << COMPRESSION_UNIT;
     let unit_len = unit_clusters * cluster;
+    let valid = data.data_size.min(data.initialized_size);
     let (mut stored, mut unit) = (zeroed(unit_len)?, zeroed(unit_len)?);
     let mut pos = offset;
     while !buf.is_empty() {
@@ -189,8 +191,9 @@ fn read_compressed(
 
         let skip = (pos - start) as usize;
         let (head, rest) = buf.split_at_mut(buf.len().min(unit_len as usize - skip));
-        // A unit cut short by missing runs must not pass for one padded with holes.
-        if (skip + head.len()) as u64 > mapped * cluster {
+        // A unit cut short by missing runs must not pass for one padded with holes, nor for
+        // one stored as it is: the clusters that are left of it may hold LZNT1.
+        if mapped < unit_clusters && start + mapped * cluster < valid {
             return Err(Error::Unmapped {
                 vcn: first + mapped,
             });

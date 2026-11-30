@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::iter;
 use std::mem;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
@@ -52,8 +53,8 @@ pub struct SalvageReport {
     /// Reparse points that were extracted all the same, as the plain files and directories
     /// that the volume also holds them as.
     pub reparse_points: Vec<Reparsed>,
-    /// Stretches of written files that could not be read, or that no run maps, and that hold
-    /// zeroes instead.
+    /// Stretches of written files that could not be read, that no run maps, or that a cloud
+    /// file does not hold on the volume, and that hold zeroes instead.
     pub bad_ranges: Vec<BadRange>,
 }
 
@@ -102,6 +103,8 @@ pub struct Reparsed {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BadRange {
+    /// The written file, from the output directory on: not always under the name that it has
+    /// on the volume, which may be one that the directory holds already or cannot take.
     pub path: String,
     /// Where in the file the unreadable stretch starts, in bytes.
     pub offset: u64,
@@ -121,6 +124,8 @@ struct Job<'a> {
     /// Index of the output directory it goes to.
     dir: usize,
     name: String,
+    /// Whether its holes stand for what is not on the volume rather than for zeroes.
+    offline: bool,
 }
 
 /// Extracts every file that `index` has a path for into `options.out_dir`.
@@ -248,6 +253,9 @@ pub fn salvage(
                     stream,
                     dir,
                     name,
+                    // A reparse point that got this far holds its contents itself, as far as
+                    // its provider has brought them down. Compressed, it has holes of its own.
+                    offline: unnamed && file.reparse.is_some() && !stream.compressed,
                 });
             }
             // NTFS keeps some of its own files as nothing but indexes or named streams.
@@ -267,26 +275,30 @@ pub fn salvage(
     for at in order {
         let job = &jobs[at];
         let dest = dirs[job.dir].join(&job.name);
-        let path = || stream_path(index, job.node, job.stream);
         let source = Source {
             reader,
             boot: &model.boot,
             stream: job.stream,
             skip_bad: options.skip_bad_sectors,
+            offline: job.offline,
         };
         match source.extract(&dest, &mut buf)? {
             Ok(bad) => {
                 done[at] = true;
                 report.files += 1;
                 report.bytes = report.bytes.saturating_add(job.stream.size());
+                let written = dest.strip_prefix(out).unwrap_or(&dest);
                 let bad = bad.into_iter().map(|range| BadRange {
-                    path: path(),
+                    path: written.display().to_string(),
                     offset: range.start,
                     len: range.end - range.start,
                 });
                 report.bad_ranges.extend(bad);
             }
-            Err((reason, detail)) => report.skip(path(), Some(job.record), reason, detail),
+            Err((reason, detail)) => {
+                let path = stream_path(index, job.node, job.stream);
+                report.skip(path, Some(job.record), reason, detail);
+            }
         }
     }
     for (job, node, dir, name) in links {
@@ -361,12 +373,13 @@ struct Source<'a> {
     boot: &'a BootSector,
     stream: &'a Stream,
     skip_bad: bool,
+    offline: bool,
 }
 
 impl Source<'_> {
     /// Copies the stream into a new file at `dest` and returns the byte ranges that hold
-    /// zeroes for want of anything to read: those that no run maps, and with `skip_bad` those
-    /// that the device would not give up.
+    /// zeroes for want of anything to read: those that no run maps, with `offline` the holes,
+    /// and with `skip_bad` those that the device would not give up.
     ///
     /// The inner error leaves no file behind and costs only this one; the outer one is the
     /// output directory's, and ends the run.
@@ -386,7 +399,16 @@ impl Source<'_> {
         }
         let (stored, unmapped) = layout(self.stream, self.boot.cluster_size.into());
         let mut bad = Vec::new();
-        for range in stored {
+        // An empty range where the runs end has the hole that may lie before it count as well.
+        let runs_end = unmapped.start..unmapped.start;
+        let mut end = 0;
+        for range in stored.into_iter().chain(iter::once(runs_end)) {
+            // In a file that is only partly on the volume, a hole is not zeroes but a stretch
+            // that is elsewhere.
+            if self.offline && end < range.start {
+                mark(&mut bad, end..range.start);
+            }
+            end = range.end;
             let mut offset = range.start;
             while offset < range.end {
                 let chunk = &mut buf[..(range.end - offset).min(CHUNK as u64) as usize];
@@ -478,7 +500,8 @@ fn mark(bad: &mut Vec<Range<u64>>, range: Range<u64>) {
 }
 
 /// The byte ranges of `stream` that clusters or the MFT back, and the range at the end of its
-/// valid data that no run maps at all, which is empty unless the runs were cut short.
+/// valid data that no run maps, or none that makes a whole compression unit, which is empty
+/// unless the runs were cut short.
 ///
 /// Everything else, holes and whatever lies past the valid data, reads as zeroes and need not
 /// be read at all, which keeps the work in proportion to what a sparse file stores rather than
@@ -493,14 +516,20 @@ fn layout(stream: &Stream, cluster: u64) -> (Vec<Range<u64>>, Range<u64>) {
         Content::NonResident(data) => data,
     };
     let valid = data.data_size.min(data.initialized_size);
-    // A hole is a run like any other. What lies behind the last run is not in the stream.
-    let mapped = valid.min(data.clusters().saturating_mul(cluster));
     // A compression unit decodes as a whole from the clusters that lead it.
     let unit = if stream.compressed {
         COMPRESSION_UNIT
     } else {
         1
     };
+    // A hole is a run like any other. What lies behind the last run is not in the stream, and
+    // neither is the rest of a unit that the runs end in: what it holds may be LZNT1 that
+    // nothing can decode any more.
+    let mut mapped = data.clusters().saturating_mul(cluster);
+    if mapped < valid {
+        mapped -= mapped % (unit * cluster);
+    }
+    let mapped = valid.min(mapped);
     for run in data.runs.iter().filter(|run| run.lcn.is_some()) {
         let bytes = |vcn: u64| vcn.saturating_mul(cluster).min(mapped);
         let start = bytes(run.vcn - run.vcn % unit);
@@ -558,7 +587,9 @@ mod tests {
 
     #[test]
     fn a_further_name_never_replaces_what_is_there() {
+        // An earlier process of the same number may have died with the directory in place.
         let dir = std::env::temp_dir().join(format!("fst-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let (source, taken) = (dir.join("source"), dir.join("taken"));
         fs::write(&source, "linked").unwrap();

@@ -7,9 +7,9 @@ use std::process::{Command, Output, Stdio};
 use ntfs_core::AttrType;
 use serde_json::Value;
 use testkit::{
-    CLUSTER, LABEL, ROOT, directory_record, file_name, file_record, file_ref, first_run, install,
-    named, non_resident, open, populated, record_offset, small_file, standard_information,
-    stream_offset,
+    CLUSTER, LABEL, ROOT, cloud, directory_record, file_name, file_record, file_ref, first_run,
+    install, named, non_resident, open, pattern, populated, record_offset, small_file,
+    standard_information, stream_offset, write,
 };
 
 const OK: i32 = 0;
@@ -206,6 +206,46 @@ fn audit_exit_code_tells_damage_from_inconsistency() {
     assert!(stderr.contains("cannot bootstrap $MFT"), "{stderr}");
     let (code, ..) = fst(&["info", image]);
     assert_eq!(code, REFUSED);
+
+    // Nor is one that its device holds only half of.
+    fs::write(image, &fixture.volume.0[..fixture.volume.0.len() / 2]).unwrap();
+    let (code, stdout, stderr) = fst(&["audit", image]);
+    assert_eq!((code, stdout.as_str()), (CORRUPTION, ""));
+    assert!(stderr.contains("its device holds only"), "{stderr}");
+}
+
+#[test]
+fn a_cloud_file_that_is_partly_elsewhere_is_salvaged_in_part() {
+    let image = scratch("cli-cloud.img");
+    let mut volume = testkit::fresh(&image);
+    let model = open(&volume);
+    // Four clusters, of which OneDrive has brought down the first.
+    let free = model.bitmap.as_ref().unwrap().free_extents().last();
+    let free = free.unwrap().start;
+    let local = pattern(9, CLUSTER);
+    write(&mut volume, free as usize * CLUSTER, &local);
+    let size = 4 * CLUSTER as u64;
+    let attributes = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "partial.bin"),
+        non_resident(0x80, &[(Some(free), 1), (None, 3)], size, size),
+        cloud(),
+    ];
+    install(&mut volume, &model, &file_record(16, 0, &attributes));
+    fs::write(&image, &volume.0).unwrap();
+
+    let out = scratch("cli-cloud-out");
+    let _ = fs::remove_dir_all(&out);
+    let args = ["salvage", image.to_str().unwrap(), "--json", "--out"];
+    let (code, stdout, stderr) = fst(&[&args[..], &[out.to_str().unwrap()]].concat());
+    // What is on the volume is rescued, and the rest is not passed off as the zeroes of a hole.
+    assert_eq!((code, stderr.as_str()), (WARNINGS, ""));
+    let offline = serde_json::json!([
+        { "path": "partial.bin", "offset": CLUSTER, "len": 3 * CLUSTER }
+    ]);
+    assert_eq!(json(&stdout)["bad_ranges"], offline);
+    let expected = [&local[..], &vec![0; 3 * CLUSTER]].concat();
+    assert!(fs::read(out.join("partial.bin")).unwrap() == expected);
 }
 
 #[test]

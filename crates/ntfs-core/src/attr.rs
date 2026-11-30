@@ -146,7 +146,7 @@ pub enum Content {
     NonResident(NonResident),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NonResident {
     /// Contiguous in VCN order, starting at VCN 0.
     pub runs: Vec<Run>,
