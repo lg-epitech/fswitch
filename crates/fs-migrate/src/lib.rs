@@ -32,7 +32,7 @@ mod sys;
 mod undo;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ext4_plan::Refusal;
 
@@ -42,8 +42,8 @@ pub use commit::{
 };
 pub use device::{BlockDevice, CommitShield, OsDevice};
 pub use guard::StagingGuard;
-pub use part::{PartitionType, PartitionTypeBackup, Patch, Retype, retype};
-pub use undo::{SealSummary, UndoRecord, UndoSource, UndoState};
+pub use part::{PartitionType, PartitionTypeBackup, Patch, Retype, partition_type, retype};
+pub use undo::{SealSummary, UndoHost, UndoRecord, UndoSource, UndoState};
 
 /// Why a volume was not converted, restored or finalized.
 #[derive(Debug, thiserror::Error)]
@@ -99,4 +99,10 @@ pub enum MigrateError {
     SealBroken(String),
     #[error("the volume is not an ext4 filesystem on probation: {0}")]
     NotInProbation(String),
+}
+
+/// Adapter for `map_err` that says which file on the host an error is about.
+fn on_host(path: &Path) -> impl FnOnce(io::Error) -> MigrateError {
+    let path = path.to_owned();
+    move |source| MigrateError::Host { path, source }
 }

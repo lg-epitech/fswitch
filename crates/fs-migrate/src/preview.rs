@@ -9,11 +9,11 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File as HostFile};
+use std::fs::{self, DirBuilder, File as HostFile};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +24,7 @@ use ext4_plan::{
 use ntfs_core::{AttrType, Content, File, Stream, VolumeModel, read_stream_range};
 use ntfs_ops::PathIndex;
 
+use crate::device::directory;
 use crate::seal::IMMUTABLE_FL;
 use crate::{BlockDevice, MigrateError, sys};
 
@@ -58,11 +59,18 @@ pub(crate) fn output(tool: &'static str, args: &[&OsStr]) -> Result<String, Migr
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// `path` with `suffix` behind its name.
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    name.into()
+/// Makes a directory in `parent` for this run alone, named after `name`, and returns where
+/// it is. One that is there already is never taken over, whoever made it and whatever is in
+/// it: the next name is tried. Nobody else gets to look into it, or to put anything there.
+fn scratch(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let mut attempt = 0u32;
+    loop {
+        let dir = parent.join(format!("{name}-{}-{attempt}", process::id()));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            made => return made.map(|()| dir),
+        }
+    }
 }
 
 /// Blocks of a file from `logical` on, which lie from `physical` on.
@@ -208,13 +216,17 @@ impl Gate<'_> {
         Ok(sources)
     }
 
-    /// Copies the image to a file next to it, and gives the copy the header and the wiped
-    /// backup boot sector. Holes stay holes, and blocks are shared where the filesystem that
-    /// holds the image can share them.
+    /// Copies the image to a file in a directory of its own next to it, and gives the copy
+    /// the header and the wiped backup boot sector. Holes stay holes, and blocks are shared
+    /// where the filesystem that holds the image can share them.
     fn copied(&self) -> Result<Preview, MigrateError> {
-        let path = suffixed(self.path, ".fst-preview");
+        let name = self.path.file_name().unwrap_or_default();
+        let name = format!("{}.fst-preview", name.to_string_lossy());
+        let dir = scratch(directory(self.path), &name)?;
+        // Only what this has made itself is ever removed again.
+        let path = dir.join("image");
         let preview = Preview {
-            scratch: vec![path.clone()],
+            scratch: vec![dir, path.clone()],
             path,
             teardown: Vec::new(),
         };
@@ -238,9 +250,8 @@ impl Gate<'_> {
     /// The volume is reached through a read-only loop device rather than by itself: the
     /// device-mapper claims what it maps, and the volume stays claimed by the conversion.
     fn mapped(&self) -> Result<Preview, MigrateError> {
-        let name = format!("fst-preview-{}", process::id());
-        let dir = Path::new("/run").join(&name);
-        fs::create_dir(&dir)?;
+        let dir = scratch(Path::new("/run"), "fst-preview")?;
+        let name = dir.file_name().unwrap_or_default().to_owned();
         let mut preview = Preview {
             path: Path::new("/dev/mapper").join(&name),
             teardown: Vec::new(),
@@ -292,8 +303,10 @@ impl Gate<'_> {
             table.as_ref(),
         ];
         output("dmsetup", &create)?;
-        let remove = ["dmsetup", "remove", "--retry", &name].map(OsStr::new);
-        preview.teardown.push(command(&remove));
+        let remove = ["dmsetup", "remove", "--retry"].map(OsStr::new);
+        preview
+            .teardown
+            .push(command(&[&remove[..], &[&name]].concat()));
         output("blockdev", &["--setro".as_ref(), preview.path.as_ref()])?;
         Ok(preview)
     }
@@ -324,15 +337,19 @@ impl Gate<'_> {
             let report = String::from_utf8_lossy(&check.stdout);
             return failed(format!("e2fsck finds fault with it:\n{}", report.trim()));
         }
-        // Neither says anything of a volume that has two signatures to tell apart.
+        // Neither says anything of a volume that has two signatures to tell apart, and
+        // neither is taken at its word if it fails.
         let probe = ["-p", "-o", "value", "-s", "TYPE"].map(OsStr::new);
         let probed = run("blkid", &[&probe[..], &[preview]].concat())?;
         let list = ["--no-act", "--noheadings", "--output", "TYPE"].map(OsStr::new);
         let listed = run("wipefs", &[&list[..], &[preview]].concat())?;
         for (tool, found) in [("blkid", probed), ("wipefs", listed)] {
-            let found = String::from_utf8_lossy(&found.stdout);
-            if found.trim() != "ext4" {
-                return failed(format!("{tool} finds {:?} in place of ext4", found.trim()));
+            let kind = String::from_utf8_lossy(&found.stdout);
+            if !found.status.success() || kind.trim() != "ext4" {
+                let said = String::from_utf8_lossy(&found.stderr);
+                let (kind, status) = (kind.trim(), found.status);
+                let found = format!("{tool} finds {kind:?} in place of ext4 ({status}) {said}");
+                return failed(found.trim_end().into());
             }
         }
 
@@ -386,7 +403,7 @@ impl Gate<'_> {
         let requests = carried
             .iter()
             .map(|(inode, _)| format!("stat <{0}>\nex <{0}>\n", inode.ino));
-        let script = suffixed(&preview.path, ".debugfs");
+        let script = preview.scratch[0].join("debugfs");
         preview.scratch.push(script.clone());
         fs::write(&script, requests.collect::<String>())?;
         let image = HostFile::open(&preview.path)?;
@@ -548,6 +565,11 @@ impl Gate<'_> {
 
         let stream = source.and_then(|file| file.stream(AttrType::DATA, ""));
         let file = HostFile::open(path).map_err(failed)?;
+        // What keeps the blocks that the file shares with NTFS as they are is the kernel
+        // refusing every change to it.
+        if sys::inode_flags(&file).map_err(failed)? & IMMUTABLE_FL == 0 {
+            return Err(format!("{} is not immutable", path.display()));
+        }
         let mut mapped = Vec::new();
         for extent in sys::fiemap(&file).map_err(failed)? {
             let blocks =
@@ -689,8 +711,11 @@ impl Gate<'_> {
         let left_out = |from: u64, to: u64| {
             let lost = |run: &&Mapped| {
                 let (start, end) = (run.logical.max(from), run.end().min(to));
-                let spared = start >= tail && run.physical + (end - run.logical) <= header;
-                start < end && !spared
+                // A run that has no block here ends before it starts.
+                if start >= end {
+                    return false;
+                }
+                start < tail || run.physical + (end - run.logical) > header
             };
             let lost = runs.iter().find(lost);
             lost.map_or(Ok(()), |_| {

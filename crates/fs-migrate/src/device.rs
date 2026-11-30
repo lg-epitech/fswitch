@@ -11,7 +11,8 @@ use std::{fmt, str};
 
 use ntfs_core::BlockReader;
 
-use crate::{MigrateError, sys};
+use crate::sys::{self, Backing};
+use crate::{MigrateError, on_host};
 
 /// A volume that can be written as well as read. Writes go through `&self`, as reads do:
 /// staging reads what it copies from the device that it writes to.
@@ -87,6 +88,53 @@ fn block_device(path: &Path) -> Option<DevNo> {
     block.then(|| devno(metadata.rdev()))
 }
 
+/// Refuses the block device at `path` if it is mounted, as whatever.
+pub(crate) fn unmounted(path: &Path) -> Result<(), MigrateError> {
+    let Some(device) = block_device(path) else {
+        return Ok(());
+    };
+    let holds =
+        |mount: &Mount| mount.device == device || block_device(&mount.source) == Some(device);
+    match mounted()?.into_iter().find(holds) {
+        Some(mount) => Err(MigrateError::Mounted {
+            system: mount.point == Path::new("/") || mount.point.starts_with("/boot"),
+            point: mount.point,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The directory that `file` is in, which for a bare name is the current one.
+pub(crate) fn directory(file: &Path) -> &Path {
+    let named = file.parent().filter(|dir| *dir != Path::new(""));
+    named.unwrap_or(Path::new("."))
+}
+
+/// Refuses `file` as the place of an undo file on the host if what is there is none that
+/// could be one: a symbolic link, anything but a regular file, or the volume at `volume`
+/// itself by another name. Returns whether anything is there.
+pub(crate) fn undo_file(file: &Path, volume: &Path) -> Result<bool, MigrateError> {
+    let found = match fs::symlink_metadata(file) {
+        Ok(found) => found,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(on_host(file)(error)),
+    };
+    let same = |volume: fs::Metadata| (volume.dev(), volume.ino()) == (found.dev(), found.ino());
+    let why = if found.file_type().is_symlink() {
+        "is a symbolic link, and an undo file is written where it is named and nowhere else"
+    } else if !found.is_file() {
+        "is no regular file"
+    } else if fs::metadata(volume).is_ok_and(same) {
+        "is the volume itself"
+    } else {
+        return Ok(true);
+    };
+    let file = file.display();
+    Err(MigrateError::Refused(format!(
+        "{file} {why}; --undo-file names a file of its own"
+    )))
+}
+
 /// A partition, as sysfs describes it.
 #[derive(Debug)]
 pub(crate) struct Partition {
@@ -160,14 +208,30 @@ fn disks_under(path: &Path, mounts: &[Mount]) -> BTreeSet<OsString> {
     found
 }
 
-/// What there is to warn of before a block device is converted: sharing a disk with the
-/// running system, or with the undo file that is the way back. Refuses an undo file that
-/// would lie on the volume itself.
+/// What there is to warn of before a volume is converted: an undo file that the next
+/// reboot takes along and, for a block device, sharing a disk with the running system, or
+/// with the undo file that is the way back. Refuses an undo file that would lie on the
+/// volume itself.
 pub(crate) fn guardrails(
     path: &Path,
     undo_dir: Option<&Path>,
 ) -> Result<Vec<String>, MigrateError> {
     let mut warnings = Vec::new();
+    if let Some(undo_dir) = undo_dir {
+        let kept = match sys::backing(undo_dir).map_err(on_host(undo_dir))? {
+            Backing::Memory => Some("is kept in memory"),
+            Backing::Overlay => Some("is an overlay, which a live system keeps in memory"),
+            Backing::Other => None,
+        };
+        if let Some(kept) = kept {
+            warnings.push(format!(
+                "the undo file in {} is on a filesystem that {kept}: it is gone with the next \
+                 reboot, and the way back with it unless the volume still holds its own copy; \
+                 --undo-file on a disk keeps it",
+                undo_dir.display()
+            ));
+        }
+    }
     let Some(device) = block_device(path) else {
         return Ok(warnings);
     };
@@ -211,33 +275,28 @@ pub struct OsDevice {
     file: File,
     len: u64,
     block: bool,
-    path: PathBuf,
 }
 
 impl OsDevice {
     /// Opens the volume at `path` for reading and writing.
     ///
     /// A block device takes root, must be mounted nowhere, and is opened exclusively, so
-    /// that nothing can mount it for as long as it stays open. An image file is opened as
-    /// any file is, by whoever may write to it.
+    /// that nothing can mount it for as long as it stays open. An image file is opened by
+    /// whoever may write to it, and locked, so that no two conversions have it at once.
     pub fn open(path: &Path) -> Result<Self, MigrateError> {
         let mut options = File::options();
         options.read(true).write(true);
-        let Some(device) = block_device(path) else {
-            return Ok(Self::from(options.open(path)?, false, path)?);
-        };
+        if block_device(path).is_none() {
+            let file = options.open(path)?;
+            return match sys::lock(&file) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(MigrateError::Busy),
+                locked => Ok(locked.and_then(|()| Self::from(file, false))?),
+            };
+        }
         if sys::euid() != 0 {
             return Err(MigrateError::NotRoot);
         }
-        let holds =
-            |mount: &Mount| mount.device == device || block_device(&mount.source) == Some(device);
-        if let Some(mount) = mounted()?.into_iter().find(holds) {
-            let system = mount.point == Path::new("/") || mount.point.starts_with("/boot");
-            return Err(MigrateError::Mounted {
-                point: mount.point,
-                system,
-            });
-        }
+        unmounted(path)?;
         // On a block device, this is what keeps everyone else from opening it likewise,
         // and mounting it is opening it likewise.
         let file = options.custom_flags(libc::O_EXCL).open(path);
@@ -245,30 +304,20 @@ impl OsDevice {
             Some(libc::EBUSY) => MigrateError::Busy,
             _ => error.into(),
         })?;
-        Ok(Self::from(file, true, path)?)
+        Ok(Self::from(file, true)?)
     }
 
     /// Opens a whole disk for the sake of its partition table. It is not claimed: the other
     /// partitions on it may well be mounted.
     pub(crate) fn open_disk(path: &Path) -> io::Result<Self> {
         let file = File::options().read(true).write(true).open(path)?;
-        Self::from(file, true, path)
+        Self::from(file, true)
     }
 
-    fn from(mut file: File, block: bool, path: &Path) -> io::Result<Self> {
+    fn from(mut file: File, block: bool) -> io::Result<Self> {
         // The metadata of a block device says that it is empty; where it ends does not.
         let len = file.seek(SeekFrom::End(0))?;
-        let path = path.to_owned();
-        Ok(Self {
-            file,
-            len,
-            block,
-            path,
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
+        Ok(Self { file, len, block })
     }
 }
 
@@ -337,6 +386,8 @@ impl BlockReader for Overlay<'_> {
 /// that way before anything else does. The buffers that the writes come from are locked
 /// into memory, as far as the system allows, so that none has to be read back from swap
 /// that may lie on the very disk.
+///
+/// A signal mask is one thread's own, so the shield stays on the thread that raised it.
 pub struct CommitShield<'a> {
     locked: Vec<&'a [u8]>,
     _mask: sys::SignalMask,

@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use ext4_plan::{ANCHOR_INO, BLOCK_SIZE, BLOCKS_PER_GROUP, DESC_SIZE, EXT_INIT_MAX_LEN, Extent};
 use ext4_plan::{EXTENTS_PER_BLOCK, INODE_SIZE};
-use ext4_synth::crc32c;
+use ext4_synth::{Block, crc32c};
 use ntfs_core::{BlockReader, VolumeModel};
 
 use crate::MigrateError;
@@ -18,6 +18,14 @@ use crate::undo::{SealSummary, UndoRecord};
 
 const MAGIC: u16 = 0xEF53;
 const COMPAT_HAS_JOURNAL: u32 = 0x0004;
+/// Group descriptors that lie elsewhere than behind the superblock.
+const INCOMPAT_META_BG: u32 = 0x0010;
+/// Checksums that start from a seed of the superblock's rather than from its UUID.
+const INCOMPAT_CSUM_SEED: u32 = 0x2000;
+const RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+/// A group whose bitmap on the volume was never written, and stands for nothing.
+const BG_INODE_UNINIT: u16 = 0x0001;
+const BG_BLOCK_UNINIT: u16 = 0x0002;
 pub(crate) const IMMUTABLE_FL: u32 = 0x0000_0010;
 const EXTENTS_FL: u32 = 0x0008_0000;
 const S_IFMT: u16 = 0o170_000;
@@ -100,13 +108,44 @@ pub(crate) struct Ext4<'a> {
     pub(crate) inodes: u32,
     inodes_per_group: u32,
     pub(crate) has_journal: bool,
+    /// What the checksums of the filesystem start from.
+    seed: u32,
     descriptors: Vec<u8>,
 }
 
 impl<'a> Ext4<'a> {
     /// Reads the superblock and the group descriptors that `group` holds: the ones that
-    /// count if it is 0, or else a backup, which is as staging left it.
+    /// count if it is 0, or else a backup, which is as staging left it. The descriptors
+    /// must be as whole as the superblock: half of them make no filesystem, whatever the
+    /// superblock says.
     pub(crate) fn open(reader: &'a dyn BlockReader, group: u64) -> io::Result<Self> {
+        let fs = Self::read(reader, group)?;
+        if !fs.descriptors_whole() {
+            return Err(invalid("the group descriptors fail their checksums"));
+        }
+        Ok(fs)
+    }
+
+    /// Whether the volume holds, from block 0 on, a filesystem for the kernel to mount: a
+    /// superblock that is whole. Unless, that is, it is one of this shape whose group
+    /// descriptors are not, which nothing mounts: a rollback that stopped before it got to
+    /// block 0 leaves that.
+    pub(crate) fn mountable(reader: &'a dyn BlockReader) -> io::Result<bool> {
+        let mut raw = [0; 1024];
+        reader.read_exact_at(1024, &mut raw)?;
+        if superblock_uuid(&raw).is_none() {
+            return Ok(false);
+        }
+        match Self::read(reader, 0) {
+            Ok(fs) => Ok(fs.descriptors_whole()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reads the superblock that `group` holds, and the group descriptors behind it as
+    /// they are.
+    fn read(reader: &'a dyn BlockReader, group: u64) -> io::Result<Self> {
         let first = group * BLOCKS_PER_GROUP;
         // Only the superblock of block 0 leaves room for a boot sector before it.
         let at = if group == 0 { 1024 } else { first * BLOCK_SIZE };
@@ -115,6 +154,10 @@ impl<'a> Ext4<'a> {
         let uuid = superblock_uuid(&raw).ok_or_else(|| invalid("no ext4 superblock"))?;
         let total_blocks = split(&raw, 0x04, 0x150);
         let inodes_per_group = u32_at(&raw, 0x28);
+        let incompat = u32_at(&raw, 0x60);
+        let groups = total_blocks.div_ceil(BLOCKS_PER_GROUP);
+        // No count of groups is so large that this overflows.
+        let len = (groups * DESC_SIZE).next_multiple_of(BLOCK_SIZE);
         let shape = [
             u32_at(&raw, 0x18) == 2,
             u64::from(u32_at(&raw, 0x20)) == BLOCKS_PER_GROUP,
@@ -125,17 +168,21 @@ impl<'a> Ext4<'a> {
             total_blocks
                 .checked_mul(BLOCK_SIZE)
                 .is_some_and(|len| len <= reader.len()),
+            // The descriptors lie behind the superblock, all of them, and are checked by
+            // CRC32C as the superblock is.
+            first + 1 + len / BLOCK_SIZE <= total_blocks,
+            incompat & INCOMPAT_META_BG == 0,
+            u32_at(&raw, 0x64) & RO_COMPAT_METADATA_CSUM != 0,
         ];
         if shape.contains(&false) {
             return Err(invalid(
                 "an ext4 filesystem, but not one of the shape that fst makes",
             ));
         }
-        let groups = total_blocks.div_ceil(BLOCKS_PER_GROUP);
-        let len = (groups * DESC_SIZE).next_multiple_of(BLOCK_SIZE);
         let mut descriptors = vec![0; len as usize];
         reader.read_exact_at((first + 1) * BLOCK_SIZE, &mut descriptors)?;
         let label = raw[0x78..0x88].split(|&byte| byte == 0).next();
+        let seeded = incompat & INCOMPAT_CSUM_SEED != 0;
         Ok(Self {
             reader,
             uuid,
@@ -144,8 +191,38 @@ impl<'a> Ext4<'a> {
             inodes: u32_at(&raw, 0x00),
             inodes_per_group,
             has_journal: u32_at(&raw, 0x5C) & COMPAT_HAS_JOURNAL != 0,
+            seed: if seeded {
+                u32_at(&raw, 0x270)
+            } else {
+                crc32c(!0, &uuid)
+            },
             descriptors,
         })
+    }
+
+    /// Blocks of the header: block 0 and the group descriptors.
+    pub(crate) fn header_blocks(&self) -> u64 {
+        1 + self.descriptors.len() as u64 / BLOCK_SIZE
+    }
+
+    /// Whether every group descriptor passes its checksum, and has the bitmaps and the
+    /// inode table of its group on the volume and past the header.
+    fn descriptors_whole(&self) -> bool {
+        let (descriptors, _) = self.descriptors.as_chunks::<{ DESC_SIZE as usize }>();
+        let groups = self.total_blocks.div_ceil(BLOCKS_PER_GROUP) as usize;
+        let placed = self.header_blocks()..self.total_blocks;
+        let whole = |(number, descriptor): (u32, &[u8; DESC_SIZE as usize])| {
+            // The checksum goes on from the group's number, over a descriptor whose own
+            // field for it is zero, and only half of it is kept.
+            let mut covered = *descriptor;
+            covered[0x1E..0x20].fill(0);
+            let checksum = crc32c(crc32c(self.seed, &number.to_le_bytes()), &covered);
+            let places = [(0x00, 0x20), (0x04, 0x24), (0x08, 0x28)];
+            let mut places = places.iter();
+            checksum as u16 == u16_at(descriptor, 0x1E)
+                && places.all(|&(low, high)| placed.contains(&split(descriptor, low, high)))
+        };
+        (0..).zip(descriptors).take(groups).all(whole)
     }
 
     /// The descriptor of `group`, or an error if the filesystem has no such group.
@@ -154,6 +231,25 @@ impl<'a> Ext4<'a> {
         let groups = self.total_blocks.div_ceil(BLOCKS_PER_GROUP);
         let descriptor = descriptors.iter().take(groups as usize).nth(group as usize);
         descriptor.ok_or_else(|| invalid(format!("the filesystem has no group {group}")))
+    }
+
+    /// The blocks that hold what the filesystem is made of rather than what is in it: the
+    /// header, and the bitmaps and the inode table of every group.
+    pub(crate) fn metadata(&self) -> Vec<Range<u64>> {
+        let (descriptors, _) = self.descriptors.as_chunks::<{ DESC_SIZE as usize }>();
+        let groups = self.total_blocks.div_ceil(BLOCKS_PER_GROUP) as usize;
+        let table = u64::from(self.inodes_per_group).div_ceil(BLOCK_SIZE / INODE_SIZE);
+        let of_group = |descriptor: &[u8; DESC_SIZE as usize]| {
+            let places = [(0x00, 0x20, 1), (0x04, 0x24, 1), (0x08, 0x28, table)];
+            places.map(|(low, high, len)| {
+                let start = split(descriptor, low, high);
+                start..start.saturating_add(len)
+            })
+        };
+        let groups = descriptors.iter().take(groups).flat_map(of_group);
+        std::iter::once(0..self.header_blocks())
+            .chain(groups)
+            .collect()
     }
 
     /// Reads the first `count` inodes of `group`.
@@ -184,6 +280,62 @@ impl<'a> Ext4<'a> {
         Ok(Inode { ino, raw })
     }
 
+    /// Reads the bitmap of `group` that the descriptor has at `low` and `high`. A bitmap
+    /// that was never written, which `uninit` is the mark of, has nothing in use.
+    fn bitmap(&self, group: u64, (low, high): (usize, usize), uninit: u16) -> io::Result<Block> {
+        let descriptor = self.descriptor(group)?;
+        let mut bitmap = [0; BLOCK_SIZE as usize];
+        if u16_at(descriptor, 0x12) & uninit != 0 {
+            return Ok(bitmap);
+        }
+        let at = split(descriptor, low, high);
+        if at >= self.total_blocks {
+            return Err(invalid(format!(
+                "a bitmap of group {group} is not on the volume"
+            )));
+        }
+        self.reader.read_exact_at(at * BLOCK_SIZE, &mut bitmap)?;
+        Ok(bitmap)
+    }
+
+    /// Whether the inode bitmap of its group has inode `ino` in use.
+    pub(crate) fn allocated(&self, ino: u32) -> io::Result<bool> {
+        let index = ino
+            .checked_sub(1)
+            .ok_or_else(|| invalid("inodes are numbered from 1"))?;
+        let (group, bit) = (index / self.inodes_per_group, index % self.inodes_per_group);
+        let bitmap = self.bitmap(group.into(), (0x04, 0x24), BG_INODE_UNINIT)?;
+        Ok(bitmap[bit as usize / 8] >> (bit % 8) & 1 != 0)
+    }
+
+    /// The inode that the directory `directory` has under `name`, if it has one. Its
+    /// blocks are read as the lists of entries that a directory without a hash tree keeps,
+    /// which is what every directory is until the conversion is finalized.
+    pub(crate) fn lookup(&self, directory: u32, name: &str) -> io::Result<Option<u32>> {
+        let mut block = [0; BLOCK_SIZE as usize];
+        for extent in self.extents(&self.inode(directory)?)? {
+            for index in 0..u64::from(extent.len) {
+                let at = (extent.physical + index) * BLOCK_SIZE;
+                self.reader.read_exact_at(at, &mut block)?;
+                let mut rest = &block[..];
+                // An entry is its inode, its length, the length of its name and its type,
+                // and then the name.
+                while let Some(entry) = rest.get(..8) {
+                    let len = usize::from(u16_at(entry, 4));
+                    let named = rest.get(8..8 + usize::from(entry[6]));
+                    let (Some(named), Some(next)) = (named, rest.get(len.max(8)..)) else {
+                        return Err(invalid(format!("directory {directory} is damaged")));
+                    };
+                    if u32_at(entry, 0) != 0 && named == name.as_bytes() {
+                        return Ok(Some(u32_at(entry, 0)));
+                    }
+                    rest = next;
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Hands every inode up to number `limit` that [is sealed](Inode::is_sealed) to `each`,
     /// in ascending order.
     pub(crate) fn sealed(
@@ -209,17 +361,29 @@ impl<'a> Ext4<'a> {
 
     /// The blocks that `inode` maps, in logical order, as its extent tree has them.
     pub(crate) fn extents(&self, inode: &Inode) -> io::Result<Vec<Extent>> {
+        Ok(self.tree(inode)?.0)
+    }
+
+    /// The blocks that `inode` maps, in logical order, and the blocks that hold the nodes
+    /// of its extent tree below the inode.
+    pub(crate) fn tree(&self, inode: &Inode) -> io::Result<(Vec<Extent>, Vec<u64>)> {
         if inode.flags() & EXTENTS_FL == 0 {
             return Err(invalid(format!("inode {} has no extent tree", inode.ino)));
         }
-        let mut extents = Vec::new();
-        self.node(&inode.raw[0x28..0x64], None, &mut extents)?;
-        Ok(extents)
+        let mut tree = (Vec::new(), Vec::new());
+        self.node(&inode.raw[0x28..0x64], None, &mut tree)?;
+        Ok(tree)
     }
 
     /// Appends the extents below the node in `raw`, which is `depth` levels above the leaves
-    /// unless it is the root, whose header is what says how deep the tree is.
-    fn node(&self, raw: &[u8], depth: Option<u16>, extents: &mut Vec<Extent>) -> io::Result<()> {
+    /// unless it is the root, whose header is what says how deep the tree is, and the blocks
+    /// of the nodes below it.
+    fn node(
+        &self,
+        raw: &[u8],
+        depth: Option<u16>,
+        tree: &mut (Vec<Extent>, Vec<u64>),
+    ) -> io::Result<()> {
         let (entries, max) = (usize::from(u16_at(raw, 2)), usize::from(u16_at(raw, 4)));
         let level = u16_at(raw, 6);
         let fits = entries <= max && ENTRY * (1 + max) <= raw.len() && max <= EXTENTS_PER_BLOCK;
@@ -240,7 +404,8 @@ impl<'a> Ext4<'a> {
                 }
                 let mut node = [0; BLOCK_SIZE as usize];
                 self.reader.read_exact_at(below * BLOCK_SIZE, &mut node)?;
-                self.node(&node, Some(level - 1), extents)?;
+                tree.1.push(below);
+                self.node(&node, Some(level - 1), tree)?;
                 continue;
             }
             // A length past the longest that holds data is what marks an extent as unwritten.
@@ -259,25 +424,20 @@ impl<'a> Ext4<'a> {
             if !within(extent.physical, extent.len.into()) {
                 return Err(invalid("an extent leaves the volume"));
             }
-            extents.push(extent);
+            tree.0.push(extent);
         }
         Ok(())
     }
 
-    /// The first block of `ranges`, which are sorted, that the block bitmaps have free.
+    /// The first block of `ranges`, which are sorted, that the block bitmaps have free. A
+    /// group whose bitmap was never written has every block free that these could be.
     fn first_free(&self, ranges: &[Range<u64>]) -> io::Result<Option<u64>> {
         let mut bitmap = [0; BLOCK_SIZE as usize];
         let mut loaded = None;
         for block in ranges.iter().cloned().flatten() {
             let group = block / BLOCKS_PER_GROUP;
             if loaded != Some(group) {
-                let at = split(self.descriptor(group)?, 0x00, 0x20);
-                if at >= self.total_blocks {
-                    return Err(invalid(format!(
-                        "the bitmap of group {group} is not on the volume"
-                    )));
-                }
-                self.reader.read_exact_at(at * BLOCK_SIZE, &mut bitmap)?;
+                bitmap = self.bitmap(group, (0x00, 0x20), BG_BLOCK_UNINIT)?;
                 loaded = Some(group);
             }
             let bit = (block % BLOCKS_PER_GROUP) as usize;
@@ -361,7 +521,11 @@ pub(crate) fn summarize(
 /// allocated still in use in ext4's bitmaps. Nothing is written.
 pub(crate) fn verify(volume: &dyn BlockReader, undo: &UndoRecord) -> Result<(), MigrateError> {
     let broken = |why: String| MigrateError::SealBroken(why);
-    let fs = Ext4::open(volume, 0)?;
+    // A filesystem that no longer reads is none that has kept anything as it was.
+    let fs = Ext4::open(volume, 0).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => broken(format!("the filesystem does not read: {error}")),
+        _ => error.into(),
+    })?;
     if fs.uuid != undo.ext4_uuid {
         return Err(MigrateError::WrongVolume);
     }

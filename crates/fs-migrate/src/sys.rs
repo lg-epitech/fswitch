@@ -1,9 +1,13 @@
 //! The system calls that std has no safe wrapper for. Every `unsafe` of the crate is in here.
 
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr;
 
 /// The user that the process acts as.
@@ -13,35 +17,102 @@ pub(crate) fn euid() -> u32 {
 }
 
 /// What ends a process from outside, short of the signals that nothing can block.
-const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE];
+const SIGNALS: [libc::c_int; 5] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGQUIT,
+    libc::SIGPIPE,
+];
 
-/// The signal mask that the thread had before [`block_signals`], which it gets back on drop.
-pub(crate) struct SignalMask(libc::sigset_t);
+/// The signal mask that a thread had before [`block_signals`], which it gets back on drop.
+/// A mask is one thread's own, so this never leaves the thread that it was taken on.
+pub(crate) struct SignalMask(libc::sigset_t, PhantomData<*const ()>);
 
 /// Has the calling thread, and every thread that it starts from here on, leave [`SIGNALS`]
 /// pending rather than be ended by them.
 pub(crate) fn block_signals() -> io::Result<SignalMask> {
-    let mut blocked = MaybeUninit::<libc::sigset_t>::uninit();
-    let mut before = MaybeUninit::<libc::sigset_t>::uninit();
-    // SAFETY: `sigemptyset` initializes the set that the other two calls read, the signal
-    // numbers are valid, and `sigprocmask` has written `before` once it returns 0.
+    // Zeroes, which are a set like any other: no byte is read later that nothing wrote,
+    // whatever part of the 128 that glibc has for a set the calls below fill in.
+    let mut blocked = MaybeUninit::<libc::sigset_t>::zeroed();
+    let mut before = MaybeUninit::<libc::sigset_t>::zeroed();
+    // SAFETY: both sets are initialized, the signal numbers are valid, and
+    // `pthread_sigmask` reads the one set and writes the other, which both outlive it.
     unsafe {
         libc::sigemptyset(blocked.as_mut_ptr());
         for signal in SIGNALS {
             libc::sigaddset(blocked.as_mut_ptr(), signal);
         }
-        if libc::sigprocmask(libc::SIG_BLOCK, blocked.as_ptr(), before.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
+        match libc::pthread_sigmask(libc::SIG_BLOCK, blocked.as_ptr(), before.as_mut_ptr()) {
+            0 => Ok(SignalMask(before.assume_init(), PhantomData)),
+            error => Err(io::Error::from_raw_os_error(error)),
         }
-        Ok(SignalMask(before.assume_init()))
     }
 }
 
 impl Drop for SignalMask {
     fn drop(&mut self) {
-        // SAFETY: the mask is one that `sigprocmask` filled in, and nothing is written.
-        unsafe { libc::sigprocmask(libc::SIG_SETMASK, &self.0, ptr::null_mut()) };
+        // SAFETY: the mask is one that `pthread_sigmask` filled in, and nothing is written.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, ptr::null_mut()) };
     }
+}
+
+/// Claims `file` for this process alone until it is closed, or fails at once with
+/// `WouldBlock` if another process has claimed it.
+pub(crate) fn lock(file: &File) -> io::Result<()> {
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// `TMPFS_MAGIC`, `RAMFS_MAGIC` and `OVERLAYFS_SUPER_MAGIC` of `linux/magic.h`.
+const IN_MEMORY: [u32; 2] = [0x0102_1994, 0x8584_58F6];
+const OVERLAY: u32 = 0x794C_7630;
+
+/// What a filesystem keeps its files in, as far as it tells whether they outlast a reboot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backing {
+    /// Memory: tmpfs or ramfs.
+    Memory,
+    /// Another filesystem, with the changes to it in one that is memory on a live system.
+    Overlay,
+    Other,
+}
+
+/// What the filesystem that holds `path` keeps its files in.
+pub(crate) fn backing(path: &Path) -> io::Result<Backing> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut found = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `path` ends in the NUL that `CString` gave it, and `statfs` writes nothing
+    // but the one structure, which is integers that the zeroes have initialized already.
+    let kind = unsafe {
+        if libc::statfs(path.as_ptr(), found.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        found.assume_init().f_type as u32
+    };
+    Ok(match kind {
+        kind if IN_MEMORY.contains(&kind) => Backing::Memory,
+        OVERLAY => Backing::Overlay,
+        _ => Backing::Other,
+    })
+}
+
+/// The flags of the inode behind `file`, as `FS_IOC_GETFLAGS` reports them.
+pub(crate) fn inode_flags(file: &File) -> io::Result<u32> {
+    // The request is defined for a long, and the kernel writes an int: there is room for
+    // the one, and the other is what is read.
+    let mut flags: [libc::c_int; 2] = [0; 2];
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and the kernel
+    // writes no more than a long, which two ints hold.
+    let failed =
+        unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS as _, &raw mut flags) } != 0;
+    if failed {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags[0] as u32)
 }
 
 /// Asks for the pages of `buf` to stay in memory, and says whether they will.

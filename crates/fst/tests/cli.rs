@@ -597,18 +597,13 @@ fn converts_a_volume_there_and_back_and_to_the_end() {
     let (code, stdout, _) = fst(&["audit", image]);
     assert_eq!(code, OK, "{stdout}");
     // The undo file went with the rollback. Naming it all the same is worth a warning, and
-    // no more: a volume that no commit ever began on needs none.
-    let (code, stdout, _) = fst(&["migrate", "recover", image, "--direction", "rollback"]);
-    assert_eq!(code, OK);
-    assert_eq!(
-        stdout,
-        "untouched: no commit had begun, and the volume is NTFS as it was\n"
-    );
-    let (code, stdout, _) = step("recover", &[]);
+    // no more: a volume that no commit ever began on needs none. Every step names the
+    // file, so that none looks where this machine keeps the undo files of its own volumes.
+    let (code, stdout, _) = step("recover", &["--direction", "rollback"]);
     assert_eq!(code, WARNINGS);
     assert!(stdout.starts_with("warning    "), "{stdout}");
     assert!(
-        stdout.ends_with("the volume is NTFS as it was\n"),
+        stdout.ends_with("\nuntouched: no commit had begun, and the volume is NTFS as it was\n"),
         "{stdout}"
     );
     let (code, _, stderr) = step("rollback", &[]);

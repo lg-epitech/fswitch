@@ -14,18 +14,23 @@
 //!
 //! All integers are little-endian. A CRC32C covers the whole record, and lies with the state
 //! in its first sector, so that a change of state is one sector written.
+//!
+//! The two copies are of one conversion, and every change of state is written to each that
+//! can be reached. Where they differ, one of them could not be: the state that is furthest
+//! along is the one that the conversion is in.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::ops::Range;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use ext4_plan::{BLOCK_SIZE, BLOCKS_PER_GROUP, UNDO_INO};
 use ext4_synth::crc32c;
-use ntfs_core::BlockReader;
+use ntfs_core::{BlockReader, VolumeModel};
 
 use crate::MigrateError;
-use crate::device::Overlay;
+use crate::device::{self, Overlay};
 use crate::part::{PartitionType, PartitionTypeBackup};
 use crate::seal::{Ext4, superblock_uuid};
 
@@ -43,12 +48,10 @@ const DISK: Range<usize> = 0xE0..0x120;
 /// Where the runs of the copy on the volume are listed, 16 bytes each, to the end of the
 /// first block.
 const RUNS: usize = 0x200;
-/// Where the files on the host are kept unless another place is named, each in a directory
-/// named after the serial number of its volume.
-const HOST_DIR: &str = "/var/lib/fst";
 
-/// How far the conversion that a record is of has got.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How far the conversion that a record is of has got. A state that comes later here is
+/// further along: where the copies of a record differ, it is the one that counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UndoState {
     /// The commit has begun, and may have stopped anywhere.
     Armed = 1,
@@ -56,6 +59,9 @@ pub enum UndoState {
     Committed = 2,
     /// The old header is being put back, and may be there in part.
     RollingBack = 3,
+    /// The probation is being ended, and blocks that NTFS had may have been written to:
+    /// there is no way back.
+    Finalizing = 4,
 }
 
 /// What the commit sealed: enough to tell later whether anything of NTFS's may have changed.
@@ -118,27 +124,45 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-/// The runs that the first block of a record lists, if they add up to a record whose header
-/// is `header_blocks` long.
-fn runs(first: &[u8], header_blocks: u64) -> Option<Vec<Range<u64>>> {
+/// The runs that the first block of a record lists, if they are those of the copy of a
+/// record whose header is `header_blocks` long on a volume of `total_blocks`: as many
+/// blocks as the record takes, each of them once, all past the header and on the volume.
+fn runs(first: &[u8], header_blocks: u64, total_blocks: u64) -> Option<Vec<Range<u64>>> {
     let count = u32_at(first, 0x120) as usize;
     let (listed, _) = first.get(RUNS..RUNS + 16 * count)?.as_chunks::<16>();
-    let listed = listed.iter();
-    let runs = listed.map(|run| Some(u64_at(run, 0)..u64_at(run, 0).checked_add(u64_at(run, 8))?));
-    let runs: Vec<_> = runs.collect::<Option<_>>()?;
-    let blocks = runs
-        .iter()
-        .try_fold(0u64, |sum, run| sum.checked_add(run.end - run.start));
-    (blocks == Some(2 + 2 * header_blocks)).then_some(runs)
+    let run = |run: &[u8; 16]| {
+        let (start, len) = (u64_at(run, 0), u64_at(run, 8));
+        let end = start.checked_add(len).filter(|&end| end <= total_blocks)?;
+        (len != 0 && start >= header_blocks).then_some(start..end)
+    };
+    let runs: Vec<_> = listed.iter().map(run).collect::<Option<_>>()?;
+    let blocks: u64 = runs.iter().map(|run| run.end - run.start).sum();
+    let mut sorted = runs.clone();
+    sorted.sort_by_key(|run| run.start);
+    let apart = sorted.windows(2).all(|pair| pair[0].end <= pair[1].start);
+    (apart && header_blocks.checked_mul(2)?.checked_add(2)? == blocks).then_some(runs)
+}
+
+/// Adapter that takes what is not there for what it is, and leaves a failure to read as
+/// the error that it is: the one says something of the volume, and the other does not.
+fn absent<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl UndoRecord {
     /// The most runs that the copy on the volume may lie in, for the record to say where.
     pub const MAX_RUNS: usize = (BLOCK - RUNS) / 16;
+    /// Where the files on the host are kept unless another place is named, each in a
+    /// directory named after the serial number of its volume.
+    pub const HOST_DIR: &str = "/var/lib/fst";
 
     /// Where the file on the host goes unless another place is named.
     pub fn default_path(ntfs_serial: u64) -> PathBuf {
-        Path::new(HOST_DIR).join(format!("{ntfs_serial:016x}/undo.bin"))
+        Path::new(Self::HOST_DIR).join(format!("{ntfs_serial:016x}/undo.bin"))
     }
 
     /// Serializes the record, which takes `2 + 2 * header_blocks` blocks.
@@ -219,16 +243,27 @@ impl UndoRecord {
         if crc32c(checksum, &raw[CHECKSUM.end..]) != u32_at(raw, CHECKSUM.start) {
             return Err(invalid("an undo record that fails its checksum"));
         }
-        // What passes the checksum was written by this very code, so that what follows only
-        // fails for a record from a version to come.
+        // A checksum is no secret, and whoever can write a file can write one that passes.
+        // What follows is what a commit writes and nothing else: a header of block 0 and
+        // descriptors, no longer than a block group; a boot sector of one sector, which
+        // lies behind the last whole block; and a copy on the volume that is all there.
         let unknown = || invalid("an undo record with a field that is not known");
         let state = match u32_at(raw, STATE) {
             1 => UndoState::Armed,
             2 => UndoState::Committed,
             3 => UndoState::RollingBack,
+            4 => UndoState::Finalizing,
             _ => return Err(unknown()),
         };
         let sector = u32_at(raw, 0x14) as usize;
+        let (total_blocks, backup_vbr_offset) = (u64_at(raw, 0x58), u64_at(raw, 0x68));
+        let shaped = (2..=BLOCKS_PER_GROUP.min(total_blocks)).contains(&header_blocks)
+            && (SECTOR..=BLOCK).contains(&sector)
+            && sector.is_power_of_two()
+            && backup_vbr_offset / BLOCK_SIZE == total_blocks;
+        if !shaped {
+            return Err(unknown());
+        }
         let kind = match u32_at(raw, 0xB8) {
             0 => None,
             1 => Some(PartitionType::Gpt as fn([u8; 16]) -> PartitionType),
@@ -254,9 +289,9 @@ impl UndoRecord {
             ntfs_serial: u64_at(raw, 0x28),
             ntfs_fingerprint: get(raw, 0x30),
             commit_timestamp: u64_at(raw, 0x50),
-            total_blocks: u64_at(raw, 0x58),
+            total_blocks,
             header_blocks,
-            backup_vbr_offset: u64_at(raw, 0x68),
+            backup_vbr_offset,
             partition,
             seal: SealSummary {
                 digest: get(raw, 0x70),
@@ -264,8 +299,8 @@ impl UndoRecord {
                 inodes_used: u32_at(raw, 0xB0),
                 sealed_inode_count: u32_at(raw, 0xB4),
             },
-            location: runs(raw, header_blocks).ok_or_else(unknown)?,
-            old_backup_vbr: raw.get(BLOCK..BLOCK + sector).ok_or_else(unknown)?.to_vec(),
+            location: runs(raw, header_blocks, total_blocks).ok_or_else(unknown)?,
+            old_backup_vbr: raw[BLOCK..BLOCK + sector].to_vec(),
             old_header: raw[2 * BLOCK..2 * BLOCK + header].to_vec(),
             new_header: raw[2 * BLOCK + header..].to_vec(),
         })
@@ -278,19 +313,6 @@ impl UndoRecord {
         let mut raw = self.to_bytes();
         raw.truncate(SECTOR);
         raw
-    }
-
-    /// Where on the volume the copy of the record starts, in bytes, and which state it says
-    /// that it is in, if the copy is there. Blocks that hold anything else are no longer
-    /// the record's to write to: a filesystem that was finalized has given them to others.
-    pub(crate) fn on_volume(&self, volume: &dyn BlockReader) -> io::Result<Option<(u64, u32)>> {
-        let at = self.location[0].start * BLOCK_SIZE;
-        let (mut found, own) = ([0; SECTOR], self.to_bytes());
-        volume.read_exact_at(at, &mut found)?;
-        // The state and the checksum, which lie side by side, are what changes.
-        let same = |part: Range<usize>| found[part.clone()] == own[part];
-        let there = same(0..STATE) && same(CHECKSUM.end..SECTOR);
-        Ok(there.then(|| (at, u32_at(&found, STATE))))
     }
 
     /// Whether the commit that this is the record of has got as far as its switch: block 0
@@ -320,27 +342,101 @@ impl UndoRecord {
         Overlay::new(volume, patches)
     }
 
+    /// Whether this record and `other` are of one conversion: of the same volume, as it
+    /// was then, to the same filesystem.
+    pub(crate) fn same_conversion(&self, other: &Self) -> bool {
+        (self.ext4_uuid, self.ntfs_fingerprint) == (other.ext4_uuid, other.ntfs_fingerprint)
+    }
+
+    /// Whether a volume of `len` bytes holds everything that the record names.
+    fn fits(&self, len: u64) -> bool {
+        let end = self
+            .backup_vbr_offset
+            .checked_add(self.old_backup_vbr.len() as u64);
+        end.is_some_and(|end| end <= len)
+    }
+
+    /// Whether the copy on the volume lies where NTFS has nothing, once the old header is
+    /// back: that is where staging put it, and where the contents of no file are.
+    fn in_free_space(&self, volume: &dyn BlockReader) -> io::Result<bool> {
+        let ntfs = self.ntfs(volume);
+        let allocated = match VolumeModel::open(&ntfs) {
+            Ok(model) => ext4_plan::ntfs_allocated(&model),
+            Err(ntfs_core::Error::Io { source, .. }) => return Err(source),
+            Err(_) => None,
+        };
+        let free = |run: &Range<u64>| {
+            let allocated = allocated.as_deref().unwrap_or_default();
+            let next = allocated.partition_point(|taken| taken.end <= run.start);
+            allocated
+                .get(next)
+                .is_none_or(|taken| run.end <= taken.start)
+        };
+        Ok(allocated.is_some() && self.location.iter().all(free))
+    }
+
     /// Reads the copy on the volume whose first block is `block`, if one is there.
-    fn read_at(volume: &dyn BlockReader, block: u64) -> Option<Self> {
+    pub(crate) fn read_at(volume: &dyn BlockReader, block: u64) -> io::Result<Option<Self>> {
+        let blocks = volume.len() / BLOCK_SIZE;
         let mut raw = vec![0; BLOCK];
-        volume
-            .read_exact_at(block.checked_mul(BLOCK_SIZE)?, &mut raw)
-            .ok()?;
-        // No header is longer than a block group.
-        let header_blocks = Some(u64_at(&raw, 0x60)).filter(|&blocks| blocks <= BLOCKS_PER_GROUP);
-        let runs = runs(&raw, header_blocks.filter(|_| raw.starts_with(MAGIC))?)?;
-        if runs.first()?.start != block {
-            return None;
+        if block >= blocks {
+            return Ok(None);
         }
+        volume.read_exact_at(block * BLOCK_SIZE, &mut raw)?;
+        // No header is longer than a block group, and no record names a block that the
+        // volume has not, so that nothing is read for one that is none.
+        let header_blocks = Some(u64_at(&raw, 0x60)).filter(|&blocks| blocks <= BLOCKS_PER_GROUP);
+        let total_blocks = u64_at(&raw, 0x58).min(blocks);
+        let listed = header_blocks.filter(|_| raw.starts_with(MAGIC));
+        let runs = listed.and_then(|header_blocks| runs(&raw, header_blocks, total_blocks));
+        let Some(runs) = runs.filter(|runs| runs[0].start == block) else {
+            return Ok(None);
+        };
         raw.clear();
         for run in runs {
             let at = raw.len();
             raw.resize(at + (run.end - run.start) as usize * BLOCK, 0);
-            let read = volume.read_exact_at(run.start.checked_mul(BLOCK_SIZE)?, &mut raw[at..]);
-            read.ok()?;
+            volume.read_exact_at(run.start * BLOCK_SIZE, &mut raw[at..])?;
         }
-        Self::parse(&raw).ok()
+        Ok(Self::parse(&raw)
+            .ok()
+            .filter(|record| record.fits(volume.len())))
     }
+
+    /// Reads the copy on the volume that the superblock in `group` leads to: the blocks of
+    /// `/.fst/undo`, which is a file that is in use and that nothing may write to, and the
+    /// record that says of itself that those are the blocks that it lies in. `InvalidData`
+    /// if there is no such copy.
+    fn through(volume: &dyn BlockReader, group: u64) -> io::Result<Self> {
+        let fs = Ext4::open(volume, group)?;
+        let undo = fs.inode(UNDO_INO)?;
+        if !(fs.allocated(UNDO_INO)? && undo.is_sealed()) {
+            return Err(invalid("/.fst/undo is no file that is sealed"));
+        }
+        let extents = fs.extents(&undo)?;
+        let first = extents.first().map(|extent| extent.physical);
+        let record = first
+            .map(|first| Self::read_at(volume, first))
+            .transpose()?;
+        let record = record.flatten().ok_or_else(|| invalid("no undo record"))?;
+        let mapped = extents
+            .iter()
+            .flat_map(|extent| extent.physical..extent.physical + u64::from(extent.len));
+        if !mapped.eq(record.location.iter().cloned().flatten()) {
+            return Err(invalid("an undo record that lies elsewhere than it says"));
+        }
+        Ok(record)
+    }
+}
+
+/// Where the copy of an undo record on the host is looked for.
+#[derive(Clone, Copy, Debug)]
+pub enum UndoHost<'a> {
+    /// In the one file that was named.
+    File(&'a Path),
+    /// In the files that conversions keep in a directory, one for each volume: that is
+    /// [`UndoRecord::HOST_DIR`] for every conversion that was told no other place.
+    Dir(&'a Path),
 }
 
 /// Where an undo record was found.
@@ -356,90 +452,178 @@ pub enum UndoSource {
     Scan,
 }
 
-impl UndoSource {
-    /// The file on the host, if that is where the record is from.
-    pub(crate) fn file(&self) -> Option<&Path> {
-        match self {
-            Self::File(file) => Some(file),
-            _ => None,
-        }
-    }
-}
-
+/// An undo record, and the copies of it that there are.
 #[derive(Debug)]
 pub(crate) struct Found {
+    /// The record, in the state that is furthest along of those that its copies are in.
     pub(crate) record: UndoRecord,
     pub(crate) source: UndoSource,
+    /// The file on the host that holds a copy, and the state that the copy is in.
+    pub(crate) host: Option<(PathBuf, UndoState)>,
+    /// Where the copy on the volume starts, in bytes, and the state that it is in.
+    pub(crate) on_volume: Option<(u64, UndoState)>,
 }
 
-/// Finds the undo record of `volume`: in `file` or, if none is named, in one of the files
-/// that are kept on the host; failing that, on the volume itself.
+/// Reads a file on the host that is to be an undo file: no link to one.
+pub(crate) fn read_file(file: &Path) -> io::Result<Vec<u8>> {
+    let mut options = File::options();
+    let mut file = options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(file)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
+/// Finds the undo record of `volume`, which is at `path`: on the host, where `host` says to
+/// look, and on the volume itself, each time. The copies are held against one another: they
+/// must be of one conversion, and the state of the record is the one that is furthest along.
 ///
 /// A file that is missing, torn or damaged is passed over with a warning, as the copy on the
 /// volume may still do. A file that is whole and of another volume is the wrong one to have
-/// named, and an error.
+/// named, and an error. So is a volume that does not read: what could not be looked at is
+/// not known to hold no record.
 pub(crate) fn discover(
     volume: &dyn BlockReader,
-    file: Option<&Path>,
+    path: &Path,
+    host: UndoHost<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Found>, MigrateError> {
     let mut block0 = [0; BLOCK];
     volume.read_exact_at(0, &mut block0)?;
-    let files = match file {
-        Some(file) => vec![file.to_owned()],
-        None => {
-            let kept = fs::read_dir(HOST_DIR).into_iter().flatten().flatten();
-            kept.map(|volume| volume.path().join("undo.bin")).collect()
+    let (files, named) = match host {
+        UndoHost::File(file) => {
+            device::undo_file(file, path)?;
+            (vec![file.to_owned()], true)
+        }
+        UndoHost::Dir(dir) => {
+            let kept = fs::read_dir(dir);
+            if let Err(error) = kept.as_ref().map_err(io::Error::kind)
+                && error != io::ErrorKind::NotFound
+            {
+                let dir = dir.display();
+                warnings.push(format!("the undo files in {dir} cannot be listed: {error}"));
+            }
+            let kept = kept.into_iter().flatten().flatten();
+            let files = kept.map(|volume| volume.path().join("undo.bin"));
+            (files.collect(), false)
         }
     };
-    for path in files {
-        match fs::read(&path).and_then(|raw| UndoRecord::parse(&raw)) {
-            Ok(record) if record.explains(&block0) => {
-                let source = UndoSource::File(path);
-                return Ok(Some(Found { record, source }));
+    let mut on_host = None;
+    for file in files {
+        match read_file(&file).and_then(|raw| UndoRecord::parse(&raw)) {
+            Ok(record) if record.fits(volume.len()) && record.explains(&block0) => {
+                on_host = Some((file, record));
+                break;
             }
-            Ok(_) if file.is_some() => return Err(MigrateError::WrongVolume),
+            Ok(_) if named => return Err(MigrateError::WrongVolume),
             Ok(_) => {}
-            Err(error) if file.is_none() && error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if !named && error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => warnings.push(format!(
                 "{} is of no use, so the copy on the volume is looked for: {error}",
-                path.display()
+                file.display()
             )),
         }
     }
-    Ok(on_volume(volume, &block0))
+    // The copy on the volume is where the file says, or else wherever the volume leads to
+    // one: a record of another conversion is one too, and the two are not to be mixed.
+    let named = match &on_host {
+        Some((_, record)) => {
+            let copy = UndoRecord::read_at(volume, record.location[0].start)?;
+            copy.filter(|copy| copy.same_conversion(record))
+        }
+        None => None,
+    };
+    let (copy, led) = match named {
+        Some(copy) => (Some(copy), None),
+        None => on_volume(volume, &block0)?.unzip(),
+    };
+    if let (Some((file, record)), Some(copy)) = (&on_host, &copy)
+        && !copy.same_conversion(record)
+    {
+        return Err(MigrateError::Refused(format!(
+            "{} and the undo record on the volume are of two conversions of it, and only one \
+             of them is the way back; --undo-file names the file that is, or a place where \
+             there is none",
+            file.display()
+        )));
+    }
+    let host = on_host
+        .as_ref()
+        .map(|(file, record)| (file.clone(), record.state));
+    let on_volume = copy
+        .as_ref()
+        .map(|copy| (copy.location[0].start * BLOCK_SIZE, copy.state));
+    let source = host
+        .as_ref()
+        .map(|(file, _)| UndoSource::File(file.clone()));
+    let record = on_host.map(|(_, record)| record).or(copy);
+    let (Some(record), Some(source)) = (record, source.or(led)) else {
+        return Ok(None);
+    };
+    let state = on_volume.map_or(record.state, |(_, state)| state.max(record.state));
+    Ok(Some(Found {
+        record: UndoRecord { state, ..record },
+        source,
+        host,
+        on_volume,
+    }))
 }
 
 /// Finds the copy on the volume, which lies in the blocks of `/.fst/undo`: through the inode
 /// if a superblock leads to it, the one in block 0 or the backup of it that staging wrote;
 /// and failing that by reading the volume from its start for the block that the record
 /// begins with.
-fn on_volume(volume: &dyn BlockReader, block0: &[u8; BLOCK]) -> Option<Found> {
-    let own = |block| UndoRecord::read_at(volume, block).filter(|record| record.explains(block0));
+///
+/// A filesystem that mounts keeps its record where `/.fst/undo` is, or has none: whatever
+/// else looks like one there is the contents of a file, which anyone may have written. Only
+/// a volume that is NTFS, or between the two, is looked through any further, and what is
+/// found there must lie in what NTFS has free, which the contents of no file do either.
+fn on_volume(
+    volume: &dyn BlockReader,
+    block0: &[u8; BLOCK],
+) -> io::Result<Option<(UndoRecord, UndoSource)>> {
     let through = |group| {
-        let fs = Ext4::open(volume, group).ok()?;
-        let undo = fs.inode(UNDO_INO).ok()?;
-        let record = own(fs.extents(&undo).ok()?.first()?.physical)?;
+        let record = absent(UndoRecord::through(volume, group))?;
         let source = UndoSource::Superblock { group };
-        Some(Found { record, source })
+        Ok(record
+            .filter(|record| record.explains(block0))
+            .map(|record| (record, source)))
     };
+    let primary: io::Result<_> = through(0);
+    if let Some(found) = primary? {
+        return Ok(Some(found));
+    }
+    if Ext4::mountable(volume)? {
+        return Ok(None);
+    }
     let blocks = volume.len() / BLOCK_SIZE;
     // A superblock numbers its group in 16 bits, so no backup lies in a group past them.
     let groups = blocks.div_ceil(BLOCKS_PER_GROUP).min(1 << 16);
-    (0..groups).find_map(through).or_else(|| {
-        // Read in chunks, of which the first eight bytes of each block are looked at.
-        const CHUNK: u64 = 256;
-        let mut chunk = vec![0; CHUNK as usize * BLOCK];
-        let record = (0..blocks).step_by(CHUNK as usize).find_map(|first| {
-            let len = (blocks - first).min(CHUNK) as usize * BLOCK;
-            // What cannot be read holds no record that could be.
-            let read = volume.read_exact_at(first * BLOCK_SIZE, &mut chunk[..len]);
-            read.ok()?;
-            let starts = chunk[..len].as_chunks::<BLOCK>().0.iter().zip(first..);
-            let mut starts = starts.filter(|(block, _)| block.starts_with(MAGIC));
-            starts.find_map(|(_, block)| own(block))
-        })?;
-        let source = UndoSource::Scan;
-        Some(Found { record, source })
-    })
+    for group in 1..groups {
+        if let Some((record, source)) = through(group)?
+            && record.in_free_space(volume)?
+        {
+            return Ok(Some((record, source)));
+        }
+    }
+    // Read in chunks, of which the first eight bytes of each block are looked at.
+    const CHUNK: u64 = 256;
+    let mut chunk = vec![0; CHUNK as usize * BLOCK];
+    for first in (0..blocks).step_by(CHUNK as usize) {
+        let len = (blocks - first).min(CHUNK) as usize * BLOCK;
+        volume.read_exact_at(first * BLOCK_SIZE, &mut chunk[..len])?;
+        let starts = chunk[..len].as_chunks::<BLOCK>().0.iter().zip(first..);
+        for (_, block) in starts.filter(|(block, _)| block.starts_with(MAGIC)) {
+            let record = UndoRecord::read_at(volume, block)?;
+            let record = record.filter(|record| record.explains(block0));
+            if let Some(record) = record
+                && record.in_free_space(volume)?
+            {
+                return Ok(Some((record, UndoSource::Scan)));
+            }
+        }
+    }
+    Ok(None)
 }

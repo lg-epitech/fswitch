@@ -8,21 +8,24 @@
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ext4_plan::{BLOCK_SIZE, PlanOptions};
 use ext4_synth::BlockSink;
 use fs_migrate::{
-    BlockDevice, Direction, MigrateError, OsDevice, Outcome, RunOptions, StagingGuard, UndoRecord,
-    UndoSource, UndoState, migrate_finalize, migrate_recover, migrate_rollback, migrate_run,
+    BlockDevice, Direction, MigrateError, OsDevice, Outcome, RunOptions, StagingGuard, UndoHost,
+    UndoRecord, UndoSource, UndoState, migrate_finalize, migrate_recover, migrate_rollback,
+    migrate_run, retype,
 };
 use ntfs_core::{AttrType, BlockReader, FileReader, MemReader};
 use ntfs_ops::{PathIndex, audit};
 use testkit::{
-    CLUSTER, attribute_offset, first_run, format, named, non_resident, ntfscp, open, pattern,
-    populated, record_offset, resident, rewrite, symlink, tool, write,
+    CLUSTER, first_run, format, named, non_resident, ntfscp, open, pattern, populated, resident,
+    rewrite, symlink, tool,
 };
 
 const BLOCK: usize = BLOCK_SIZE as usize;
@@ -41,9 +44,18 @@ fn places(name: &str) -> (PathBuf, PathBuf) {
     places.into()
 }
 
+/// Where the undo file of a volume is looked for: in `file`, or else in a directory that
+/// holds none, as on a machine that the volume was not converted on. Nothing here looks
+/// where the files of the machine that the tests run on are.
+fn host(file: Option<&Path>) -> UndoHost<'_> {
+    let nowhere = concat!(env!("CARGO_TARGET_TMPDIR"), "/lifecycle-no-undo-files");
+    file.map_or(UndoHost::Dir(Path::new(nowhere)), UndoHost::File)
+}
+
 /// Builds what [`populated`] builds in a new volume at `image`, and in its root directory
-/// what that lacks: a file of which only the start was ever written, one with a hole, one
-/// that is nothing but a hole, and two symlinks, one of them too long for an inode to hold.
+/// what that lacks: a file of which only the start was ever written, and whose clusters past
+/// that start are a run of their own; one with a hole; one that is nothing but a hole; and
+/// two symlinks, one of them too long for an inode to hold.
 /// Returns every path that leads to a regular file, with what the file reads as.
 fn fixture(image: &Path) -> Vec<(&'static str, Vec<u8>)> {
     let mut files = populated(image).files;
@@ -68,9 +80,14 @@ fn fixture(image: &Path) -> Vec<(&'static str, Vec<u8>)> {
     let mut volume = MemReader(fs::read(image).unwrap());
     let model = open(&volume);
 
-    let record = record_offset(&model, named(&model, "vdl.bin").record);
-    let data = attribute_offset(&volume, record, 0x80);
-    write(&mut volume, data + 56, &(valid.len() as u64).to_le_bytes());
+    // The six clusters of the file lie as they did, and are told as four and two: the two
+    // hold nothing that was ever written.
+    let lcn = first_run(&model, named(&model, "vdl.bin").record, AttrType::DATA, "").start;
+    rewrite(&mut volume, &model, "vdl.bin", |attributes| {
+        let runs = [(Some(lcn), 4), (Some(lcn + 4), 2)];
+        let (size, valid) = (stale.len() as u64, valid.len() as u64);
+        *attributes.last_mut().unwrap() = non_resident(0x80, &runs, size, valid);
+    });
     // The hole takes the place of no cluster: the four that the file has lie around it.
     let lcn = first_run(
         &model,
@@ -252,6 +269,9 @@ fn conversion_and_rollback_return_the_volume_bit_for_bit() {
     let ntfs = Ntfs::of(&original);
 
     let device = OsDevice::open(&image).unwrap();
+    // An image is one conversion's at a time.
+    let twice = OsDevice::open(&image);
+    assert!(matches!(twice, Err(MigrateError::Busy)), "{twice:?}");
     let report = migrate_run(&device, &image, &options(&undo)).unwrap();
     assert_eq!(report.undo_file.as_ref(), Some(&undo));
     assert_eq!(report.partition, None);
@@ -271,7 +291,7 @@ fn conversion_and_rollback_return_the_volume_bit_for_bit() {
     assert_eq!(record.state, UndoState::Committed);
     assert!(record.old_header == read(&original, &ntfs.header));
 
-    let rolled = migrate_rollback(&device, &image, Some(&undo)).unwrap();
+    let rolled = migrate_rollback(&device, &image, host(Some(&undo))).unwrap();
     assert_eq!(rolled.outcome, Outcome::RolledBack);
     assert_eq!(rolled.undo, Some(UndoSource::File(undo.clone())));
     let restored = MemReader(fs::read(&image).unwrap());
@@ -281,7 +301,7 @@ fn conversion_and_rollback_return_the_volume_bit_for_bit() {
     assert_eq!(tool("blkid", &probe), b"ntfs\n");
     // The record is spent: the volume will change, and it must never be applied again.
     assert!(!undo.exists());
-    let again = migrate_rollback(&device, &image, None);
+    let again = migrate_rollback(&device, &image, host(None));
     assert!(matches!(again, Err(MigrateError::NoUndo)), "{again:?}");
 }
 
@@ -358,8 +378,8 @@ fn rollback_is_refused_once_the_seal_is_broken() {
         let broken = fs::read(&image).unwrap();
         assert!(broken != converted, "{request} changed nothing");
         for refused in [
-            migrate_rollback(&device, &image, Some(&undo)),
-            migrate_recover(&device, &image, Some(&undo), Direction::Rollback),
+            migrate_rollback(&device, &image, host(Some(&undo))),
+            migrate_recover(&device, &image, host(Some(&undo)), Direction::Rollback),
         ] {
             let Err(MigrateError::SealBroken(seal)) = refused else {
                 panic!("{request}: {refused:?}")
@@ -391,7 +411,7 @@ fn rollback_is_refused_once_the_seal_is_broken() {
     other.new_header.fill(0xAA);
     let foreign = scratch("lifecycle-seal.foreign-undo");
     fs::write(&foreign, other.to_bytes()).unwrap();
-    let refused = migrate_rollback(&device, &image, Some(&foreign));
+    let refused = migrate_rollback(&device, &image, host(Some(&foreign)));
     assert!(
         matches!(refused, Err(MigrateError::WrongVolume)),
         "{refused:?}"
@@ -430,7 +450,8 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
         .map(|free| free.end - free.start)
         .sum();
 
-    let report = migrate_finalize(device, Some(&undo), true).unwrap();
+    let committed = UndoRecord::parse(&fs::read(&undo).unwrap()).unwrap();
+    let report = migrate_finalize(device, &image, host(Some(&undo)), true).unwrap();
     let finalized = fs::read(&image).unwrap();
     assert!(finalized[slack.clone()].iter().all(|&byte| byte == 0));
     assert!(finalized[slack.start - 992..slack.start] == converted[slack.start - 992..slack.start]);
@@ -484,13 +505,230 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
     // There is no way back, and nothing left that would claim to lead there.
     assert!(!undo.exists());
     let device = OsDevice::open(&image).unwrap();
-    let rolled = migrate_rollback(&device, &image, None);
+    let rolled = migrate_rollback(&device, &image, host(None));
     assert!(matches!(rolled, Err(MigrateError::NoUndo)), "{rolled:?}");
-    let again = migrate_finalize(device, None, false);
+    let again = migrate_finalize(device, &image, host(None), false);
     assert!(
         matches!(again, Err(MigrateError::NotInProbation(_))),
         "{again:?}"
     );
+
+    // Nor does anything lead there that anyone could write: a file whose contents are the
+    // undo record of this very filesystem, whole and saying of itself where it lies. It is
+    // the contents of a file, and nothing that a filesystem that mounts is taken back by.
+    // The file is made of as many blocks as the record takes, none of which is a hole, and
+    // is given its contents where it lies.
+    let forged = scratch("lifecycle-finalize.forged");
+    fs::write(&forged, vec![0xAA; committed.to_bytes().len()]).unwrap();
+    let write = format!("write {} forged", forged.display());
+    let mut run = Command::new("debugfs");
+    let run = run.args(["-w", "-R", &write]).arg(&image);
+    assert!(run.output().unwrap().status.success());
+    let first = String::from_utf8(debugfs(&image, "bmap /forged 0")).unwrap();
+    let first: u64 = first.trim().parse().unwrap();
+    let blocks = 2 + 2 * committed.header_blocks;
+    let record = UndoRecord {
+        location: std::iter::once(first..first + blocks).collect(),
+        ..committed
+    };
+    let device = OsDevice::open(&image).unwrap();
+    device
+        .write_all_at(first * BLOCK_SIZE, &record.to_bytes())
+        .unwrap();
+    assert!(debugfs(&image, "cat /forged") == record.to_bytes());
+    let forged = fs::read(&image).unwrap();
+    let ways = [Direction::Auto, Direction::Rollback, Direction::RollForward];
+    for direction in ways {
+        let refused = migrate_recover(&device, &image, host(None), direction);
+        let finalized = matches!(refused, Err(MigrateError::NotInProbation(_)));
+        assert!(finalized, "{refused:?}");
+    }
+    // A filesystem that has lost its journal again is no more of one to look through.
+    drop(device);
+    tool("tune2fs", &["-O", "^has_journal", image.to_str().unwrap()]);
+    let stripped = fs::read(&image).unwrap();
+    let device = OsDevice::open(&image).unwrap();
+    for direction in ways {
+        let refused = migrate_recover(&device, &image, host(None), direction);
+        assert!(matches!(refused, Err(MigrateError::NoUndo)), "{refused:?}");
+    }
+    let rolled = migrate_rollback(&device, &image, host(None));
+    assert!(matches!(rolled, Err(MigrateError::NoUndo)), "{rolled:?}");
+    assert!(stripped != forged && fs::read(&image).unwrap() == stripped);
+}
+
+/// A volume that takes as many writes as it has left, and fails every one after them, as a
+/// disk does that is pulled.
+struct Dying<D> {
+    device: D,
+    left: AtomicUsize,
+}
+
+impl<D: BlockDevice> BlockReader for Dying<D> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.device.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.device.len()
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for Dying<D> {
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let left = self.left.load(Ordering::Relaxed).checked_sub(1);
+        let left = left.ok_or_else(|| io::Error::other("the disk is gone"))?;
+        self.left.store(left, Ordering::Relaxed);
+        self.device.write_all_at(offset, buf)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.device.sync_data()
+    }
+
+    fn is_block_device(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began() {
+    let (image, undo) = places("finalize-guard");
+    let files = fixture(&image);
+    let device = OsDevice::open(&image).unwrap();
+    migrate_run(&device, &image, &options(&undo)).unwrap();
+    drop(device);
+    let converted = fs::read(&image).unwrap();
+    let committed = fs::read(&undo).unwrap();
+    let finalize = |host| migrate_finalize(OsDevice::open(&image).unwrap(), &image, host, false);
+    // Both copies of the record in `state`: the file, and the sector on the volume that
+    // says which state the record is in.
+    let mark = |state: UndoState| {
+        let record = UndoRecord::parse(&committed).unwrap();
+        let on_volume = record.location[0].start * BLOCK_SIZE;
+        let record = UndoRecord { state, ..record }.to_bytes();
+        fs::write(&undo, &record).unwrap();
+        let volume = fs::File::options().write(true).open(&image).unwrap();
+        volume.write_all_at(&record[..SECTOR], on_volume).unwrap();
+    };
+
+    // A rollback that has begun is completed, and a commit that never got its record
+    // marked is settled first. Neither volume is written to, and neither file.
+    for (state, way) in [
+        (
+            UndoState::RollingBack,
+            "a rollback of the volume is under way",
+        ),
+        (UndoState::Armed, "its commit was interrupted"),
+    ] {
+        mark(state);
+        let (marked, record) = (fs::read(&image).unwrap(), fs::read(&undo).unwrap());
+        let refused = finalize(host(Some(&undo))).unwrap_err();
+        assert!(refused.to_string().contains(way), "{refused}");
+        // One copy that is further along than the other is the one that counts.
+        if state == UndoState::RollingBack {
+            fs::write(&image, &converted).unwrap();
+            let refused = finalize(host(Some(&undo))).unwrap_err();
+            assert!(refused.to_string().contains(way), "{refused}");
+            fs::write(&image, &marked).unwrap();
+        }
+        assert!(fs::read(&image).unwrap() == marked && fs::read(&undo).unwrap() == record);
+    }
+    fs::write(&image, &converted).unwrap();
+    fs::write(&undo, &committed).unwrap();
+
+    // A filesystem that mke2fs made is none of the conversion's, though it has the shape
+    // of one and no journal either.
+    let plain = scratch("lifecycle-finalize-guard.ext4");
+    let _ = fs::remove_file(&plain);
+    let made = ["-q", "-t", "ext4", "-O", "^has_journal", "-b", "4096"];
+    tool(
+        "mke2fs",
+        &[&made[..], &[plain.to_str().unwrap(), "64M"]].concat(),
+    );
+    let untouched = fs::read(&plain).unwrap();
+    let device = OsDevice::open(&plain).unwrap();
+    let refused = migrate_finalize(device, &plain, host(None), false);
+    let Err(MigrateError::NotInProbation(why)) = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(why.contains("no undo record of it was found"), "{why}");
+    assert!(fs::read(&plain).unwrap() == untouched);
+
+    // The disk goes while the ends of files are zeroed: the record is marked, one of the
+    // four blocks is done, and the next write fails. From its first write on, the volume
+    // is no longer what the old header is the header of, and there is no way but on.
+    let dying = Dying {
+        device: OsDevice::open(&image).unwrap(),
+        left: AtomicUsize::new(2),
+    };
+    let failed = migrate_finalize(dying, &image, host(Some(&undo)), false);
+    assert!(matches!(failed, Err(MigrateError::Io(_))), "{failed:?}");
+    let begun = fs::read(&image).unwrap();
+    assert!(begun != converted);
+    let record = fs::read(&undo).unwrap();
+    let state = UndoRecord::parse(&record).unwrap().state;
+    assert_eq!(state, UndoState::Finalizing);
+    let device = OsDevice::open(&image).unwrap();
+    // The file may be gone, and the volume says so alone.
+    for file in [Some(undo.as_path()), None] {
+        let rolled = migrate_rollback(&device, &image, host(file));
+        assert!(
+            matches!(rolled, Err(MigrateError::NotInProbation(_))),
+            "{rolled:?}"
+        );
+        for direction in [Direction::Auto, Direction::Rollback, Direction::RollForward] {
+            let refused = migrate_recover(&device, &image, host(file), direction);
+            let Err(MigrateError::Refused(why)) = refused else {
+                panic!("{refused:?}")
+            };
+            assert!(why.contains("being finalized"), "{why}");
+        }
+    }
+    assert!(fs::read(&image).unwrap() == begun && fs::read(&undo).unwrap() == record);
+
+    let report = migrate_finalize(device, &image, host(Some(&undo)), false).unwrap();
+    assert_eq!(report.tails_zeroed, 4, "{report:?}");
+    assert_ext4(&image);
+    assert_reads(&image, &files);
+    let root = String::from_utf8(debugfs(&image, "ls -p /")).unwrap();
+    assert!(!root.contains("/.fst/") && !undo.exists(), "{root}");
+}
+
+#[test]
+fn undo_file_is_one_that_the_conversion_makes_and_nothing_that_is_there_already() {
+    let (image, undo) = places("undo-file");
+    fixture(&image);
+    let original = fs::read(&image).unwrap();
+    let device = OsDevice::open(&image).unwrap();
+    let refused = |why: &str| {
+        let refused = migrate_run(&device, &image, &options(&undo));
+        let Err(MigrateError::Refused(refusal)) = refused else {
+            panic!("{refused:?}")
+        };
+        assert!(refusal.contains(why), "{refusal}");
+        // Nothing was staged, let alone committed.
+        assert!(fs::read(&image).unwrap() == original, "{why}");
+    };
+
+    // A file that is no undo record is someone's, and stays what it is.
+    fs::write(&undo, b"not to be lost").unwrap();
+    refused("nothing is written over it");
+    assert_eq!(fs::read(&undo).unwrap(), b"not to be lost");
+    fs::remove_file(&undo).unwrap();
+
+    // A link leads wherever whoever made it wants a file written, or written over.
+    let elsewhere = scratch("lifecycle-undo-file.elsewhere");
+    let _ = fs::remove_file(&elsewhere);
+    std::os::unix::fs::symlink(&elsewhere, &undo).unwrap();
+    refused("is a symbolic link");
+    assert!(!elsewhere.exists());
+    fs::remove_file(&undo).unwrap();
+
+    // And the volume by another name is the volume.
+    fs::hard_link(&image, &undo).unwrap();
+    refused("is the volume itself");
+    fs::remove_file(&undo).unwrap();
 }
 
 /// A volume in memory.
@@ -704,7 +942,7 @@ fn recovery_converges_from_wherever_the_power_fails() {
                 lost.as_path()
             });
             let device = MemDevice::new(replayed(original.clone(), &log, &cut));
-            let report = migrate_recover(&device, &image, named, Direction::Auto);
+            let report = migrate_recover(&device, &image, host(named), Direction::Auto);
             // A record that ends in zeroes is whole before the last of it is written.
             let unsaved = cut.done < saved;
             let cut = format!("after {} entries and sectors {:?}", cut.done, cut.torn);
@@ -744,39 +982,59 @@ fn recovery_converges_from_wherever_the_power_fails() {
     }
     assert!(back > 100 && forward > 30, "{back} back, {forward} forward");
 
-    // A rollback is cut likewise. It converges to NTFS as soon as the record that is found
-    // says that it has begun, and to the ext4 volume that was until then.
+    // A rollback is cut likewise. It converges to NTFS as soon as a copy of the record
+    // that is found says that it has begun, and to the ext4 volume that was until then.
+    //
+    // The copies need not agree. A rollback from another machine leaves the file here
+    // saying that the commit went through, long after the volume says that it is being
+    // taken back: with its group descriptors gone, and the superblock still in block 0.
+    // That file is no reason to commit again what is on its way out.
     fs::write(&undo, &committed).unwrap();
     let device = LogDevice::new(MemDevice::new(converted.clone()), &undo);
-    migrate_rollback(&device, &image, Some(&undo)).unwrap();
+    migrate_rollback(&device, &image, host(Some(&undo))).unwrap();
     let log = device.log.into_inner().unwrap();
     let marked = log.iter().position(|logged| logged.write.is_some());
     let rolling = |file: &[u8]| {
         let record = UndoRecord::parse(file);
         record.is_ok_and(|record| record.state == UndoState::RollingBack)
     };
+    // The record on the volume goes with the last write, and from its first sector on.
+    let retired = log.iter().rposition(|logged| logged.write.is_some());
+    let mut diverged = 0;
     cuts(&log, 0, &mut |cut| {
         let kept = log.get(cut.done).and_then(|logged| logged.undo.as_deref());
-        for file in [kept, None] {
+        let gone = Some(cut.done) > retired || (Some(cut.done) == retired && !cut.torn.is_empty());
+        for (file, stale) in [(kept, false), (None, false), (Some(&committed[..]), true)] {
             let named = file.map(|file| {
                 fs::write(&lost, file).unwrap();
                 lost.as_path()
             });
             let begun = Some(cut.done) > marked || file.is_some_and(rolling);
             let device = MemDevice::new(replayed(converted.clone(), &log, &cut));
-            let report = migrate_recover(&device, &image, named, Direction::Auto);
+            let report = migrate_recover(&device, &image, host(named), Direction::Auto);
             let cut = format!("after {} entries and sectors {:?}", cut.done, cut.torn);
-            let report = report.unwrap_or_else(|error| panic!("{cut}: {error}"));
             let recovered = device.into_inner();
+            // With the record on the volume retired, the file is all that speaks, and it
+            // speaks of a commit that block 0 knows nothing of: which way to go is asked.
+            if stale && gone {
+                assert!(matches!(report, Err(MigrateError::Refused(_))), "{cut}");
+                ntfs.assert_restored(&MemReader(recovered), &pristine);
+                continue;
+            }
+            let report = report.unwrap_or_else(|error| panic!("{cut}: {error}"));
             if begun {
                 assert_ne!(report.outcome, Outcome::RolledForward, "{cut}");
                 ntfs.assert_restored(&MemReader(recovered), &pristine);
+                // The file is spent with the record that it was a copy of.
+                assert!(!stale || !lost.exists(), "{cut}");
+                diverged += usize::from(stale);
             } else {
                 assert_eq!(report.outcome, Outcome::RolledForward, "{cut}");
                 assert!(recovered == converted, "{cut}");
             }
         }
     });
+    assert!(diverged > 30, "{diverged} diverged");
 }
 
 #[test]
@@ -817,7 +1075,7 @@ fn volume_of_many_groups_is_recovered_through_its_backup_superblock() {
     let ntfs = Ntfs::of(&pristine);
     let descriptors = BLOCK_SIZE..ntfs.header.end;
     assert!(read(&volume, &descriptors) != read(&pristine, &descriptors));
-    let report = migrate_recover(&volume, &crashed, None, Direction::Auto).unwrap();
+    let report = migrate_recover(&volume, &crashed, host(None), Direction::Auto).unwrap();
     assert_eq!(report.outcome, Outcome::RolledBack);
     assert_eq!(report.undo, Some(UndoSource::Superblock { group: 1 }));
     assert_sound(&volume);
@@ -838,6 +1096,7 @@ impl Drop for Attached {
 fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     const WINDOWS: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
     const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+    const RECOVERY: &str = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC";
     let (image, undo) = places("loop");
     let files = fixture(&image);
     let original = MemReader(fs::read(&image).unwrap());
@@ -855,7 +1114,6 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     let script = sfdisk.stdin.take().unwrap();
     { script }.write_all(table.as_bytes()).unwrap();
     assert!(sfdisk.wait().unwrap().success());
-    let partitioned = fs::read(&disk).unwrap();
     let volume = start..start + original.0.len();
     let attach = ["--find", "--show", "--partscan", disk.to_str().unwrap()];
     let attached = String::from_utf8(tool("losetup", &attach)).unwrap();
@@ -864,6 +1122,30 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     let partition = format!("{}p1", attached.0);
     let path = Path::new(&partition);
     let kind = || String::from_utf8(tool("sfdisk", &["--part-type", &attached.0, "1"])).unwrap();
+
+    // A partition that Windows recovers itself from is none to convert, whatever it holds
+    // and whatever is to become of its type: not a byte of it is staged.
+    tool("sfdisk", &["--part-type", &attached.0, "1", RECOVERY]);
+    tool("udevadm", &["settle"]);
+    let device = OsDevice::open(path).unwrap();
+    let kept = RunOptions {
+        no_part_type: true,
+        ..options(&undo)
+    };
+    for options in [options(&undo), kept] {
+        let refused = migrate_run(&device, path, &options);
+        let Err(MigrateError::Refused(why)) = refused else {
+            panic!("{refused:?}")
+        };
+        assert!(why.contains("a Windows recovery partition"), "{why}");
+    }
+    drop(device);
+    tool("sync", &[]);
+    assert!(fs::read(&disk).unwrap()[volume.clone()] == original.0 && !undo.exists());
+    tool("sfdisk", &["--part-type", &attached.0, "1", WINDOWS]);
+    tool("udevadm", &["settle"]);
+    tool("sync", &[]);
+    let partitioned = fs::read(&disk).unwrap();
 
     // The gate that a block device passes: the device-mapper shows the volume with its
     // header on, and the kernel mounts that and reports where every file lies. The commit
@@ -878,9 +1160,12 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     assert_eq!(kind().trim(), LINUX);
     assert_ext4(path);
     assert_reads(path, &files);
-    let preview = format!("fst-preview-{}", std::process::id());
-    assert!(!Path::new("/dev/mapper").join(&preview).exists());
-    assert!(!Path::new("/run").join(&preview).exists());
+    let preview = format!("fst-preview-{}-", std::process::id());
+    for dir in ["/dev/mapper", "/run"] {
+        let names = fs::read_dir(dir).unwrap().flatten();
+        let mut names = names.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        assert_eq!(names.find(|name| name.starts_with(&preview)), None);
+    }
     drop(device);
 
     // On probation, the volume is one to mount and to write to, but for what it took over
@@ -899,10 +1184,22 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     added.unwrap();
     assert_ext4(path);
 
+    // The power fails as a rollback gives the partition its type back: the backup copy
+    // of the table has it, and the primary copy still says Linux.
+    let table = FileReader::open(&attached.0).unwrap();
+    let split = retype(&table, 512, 1, start as u64, None, |_| retyped.old).unwrap();
+    let whole = fs::File::options().write(true).open(&attached.0).unwrap();
+    for patch in &split.steps[0] {
+        whole.write_all_at(&patch.bytes, patch.offset).unwrap();
+    }
+    whole.sync_all().unwrap();
+    drop((table, whole));
+    assert_eq!(kind().trim(), LINUX);
+
     // What was added is lost with the filesystem that it was added to. NTFS is back, and
-    // so is the disk around it, to the last byte of its partition table.
+    // so is the disk around it, to the last byte of both copies of its partition table.
     let device = OsDevice::open(path).unwrap();
-    let rolled = migrate_rollback(&device, path, Some(&undo)).unwrap();
+    let rolled = migrate_rollback(&device, path, host(Some(&undo))).unwrap();
     assert_eq!(rolled.outcome, Outcome::RolledBack);
     assert_eq!(rolled.partition.unwrap().new.to_string(), WINDOWS);
     drop(device);

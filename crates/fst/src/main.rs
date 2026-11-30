@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use fs_migrate::MigrateError;
 use ntfs_core::FileReader;
 use ntfs_ops::{FileTime, InspectTarget};
 
@@ -24,8 +25,10 @@ use crate::target::TargetFs;
 const OK: u8 = 0;
 /// Warnings, or a salvage that left something out.
 const WARNINGS: u8 = 1;
+/// The volume is damaged, or a commit stopped and left it neither filesystem.
 const CORRUPTION: u8 = 2;
-/// The command line or the device is not something `fst` can work with.
+/// The command line or the device is not something `fst` can work with. Nothing was
+/// written.
 const REFUSED: u8 = 3;
 
 #[derive(Parser)]
@@ -292,7 +295,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(OK);
             }
             eprintln!("fst: {}: {error}", cli.command.device().display());
-            ExitCode::from(REFUSED)
+            // A commit that stopped is no refusal: the volume was written to, and is not
+            // known to be either filesystem.
+            let interrupted = error.downcast_ref::<MigrateError>();
+            let interrupted = matches!(interrupted, Some(MigrateError::Interrupted { .. }));
+            ExitCode::from(if interrupted { CORRUPTION } else { REFUSED })
         }
     }
 }

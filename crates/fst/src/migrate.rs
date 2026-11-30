@@ -2,17 +2,26 @@
 
 use std::error::Error;
 use std::io::{self, Write};
+use std::path::Path;
 
 use fs_migrate::{
     Direction, FinalizeReport, MigrateError, MigrateReport, OsDevice, Outcome, PartitionTypeBackup,
-    RecoverReport, RunOptions, UndoSource, migrate_finalize, migrate_recover, migrate_rollback,
-    migrate_run,
+    RecoverReport, RunOptions, UndoHost, UndoRecord, UndoSource, migrate_finalize, migrate_recover,
+    migrate_rollback, migrate_run,
 };
 
 use crate::ntfs::{PlanReport, count, is_damage, print_json, size};
 use crate::source::SourceFs;
 use crate::target::TargetFs;
-use crate::{CORRUPTION, Migrate, OK, Run, WARNINGS, Way};
+use crate::{CORRUPTION, Migrate, OK, Run, Volume, WARNINGS, Way};
+
+/// Where the copy of the undo record of `volume` on this machine is looked for.
+fn host(volume: &Volume) -> UndoHost<'_> {
+    match &volume.undo_file {
+        Some(file) => UndoHost::File(file),
+        None => UndoHost::Dir(Path::new(UndoRecord::HOST_DIR)),
+    }
+}
 
 pub(crate) fn run(step: &Migrate, out: &mut impl Write) -> Result<u8, Box<dyn Error>> {
     let (volume, report) = match step {
@@ -20,10 +29,9 @@ pub(crate) fn run(step: &Migrate, out: &mut impl Write) -> Result<u8, Box<dyn Er
         Migrate::Run(run) => return convert(run, out),
         Migrate::Rollback(volume) => {
             let device = OsDevice::open(&volume.device)?;
-            let undo_file = volume.undo_file.as_deref();
             (
                 volume,
-                migrate_rollback(&device, &volume.device, undo_file)?,
+                migrate_rollback(&device, &volume.device, host(volume))?,
             )
         }
         Migrate::Recover { volume, direction } => {
@@ -33,15 +41,14 @@ pub(crate) fn run(step: &Migrate, out: &mut impl Write) -> Result<u8, Box<dyn Er
                 Way::RollForward => Direction::RollForward,
             };
             let device = OsDevice::open(&volume.device)?;
-            let undo_file = volume.undo_file.as_deref();
             (
                 volume,
-                migrate_recover(&device, &volume.device, undo_file, direction)?,
+                migrate_recover(&device, &volume.device, host(volume), direction)?,
             )
         }
         Migrate::Finalize { volume, htree } => {
             let device = OsDevice::open(&volume.device)?;
-            let report = migrate_finalize(device, volume.undo_file.as_deref(), *htree)?;
+            let report = migrate_finalize(device, &volume.device, host(volume), *htree)?;
             if volume.json {
                 print_json(out, &report)?;
             } else {
@@ -55,7 +62,8 @@ pub(crate) fn run(step: &Migrate, out: &mut impl Write) -> Result<u8, Box<dyn Er
     } else {
         print_recovered(out, &report)?;
     }
-    // A warning here is of a copy of the undo record that was of no use.
+    // A warning here is of a copy of the undo record that was of no use, or of a partition
+    // whose type could not be given back.
     Ok(if report.warnings.is_empty() {
         OK
     } else {
@@ -79,6 +87,8 @@ fn convert(run: &Run, out: &mut impl Write) -> Result<u8, Box<dyn Error>> {
         i_understand: run.i_understand,
         verify_full: run.verify_full,
         no_part_type: run.no_part_type,
+        // What speaks against where a conversion runs is to be read before it has run.
+        warn: Some(|warning| eprintln!("fst: warning: {warning}")),
     };
     let report = match migrate_run(&device, &volume.device, &options) {
         Ok(report) => report,
