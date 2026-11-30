@@ -3,7 +3,7 @@
 use crate::{BlockReader, BootSector, Content, Error, NonResident, Run, Stream, lznt1};
 
 /// Windows only ever compresses in units of 2^4 clusters.
-const COMPRESSION_UNIT: u8 = 4;
+const COMPRESSION_UNIT: u16 = 4;
 
 /// Reads a whole stream into memory.
 pub fn read_stream(
@@ -34,7 +34,9 @@ pub(crate) fn read_at_most(
 /// when a corrupt length asks for more memory than there is.
 pub(crate) fn zeroed(len: u64) -> Result<Vec<u8>, Error> {
     let mut buf = Vec::new();
-    let size = usize::try_from(len).ok().filter(|&size| buf.try_reserve_exact(size).is_ok());
+    let size = usize::try_from(len)
+        .ok()
+        .filter(|&size| buf.try_reserve_exact(size).is_ok());
     buf.resize(size.ok_or(Error::TooLarge(len))?, 0);
     Ok(buf)
 }
@@ -43,7 +45,7 @@ pub(crate) fn zeroed(len: u64) -> Result<Vec<u8>, Error> {
 /// its length.
 ///
 /// Holes and everything past the valid data length read as zeroes. A failed device read is
-/// always an error, never zeroes.
+/// always an error, never zeroes, and so is any attempt on an encrypted stream.
 pub fn read_stream_range(
     reader: &dyn BlockReader,
     boot: &BootSector,
@@ -51,6 +53,9 @@ pub fn read_stream_range(
     offset: u64,
     buf: &mut [u8],
 ) -> Result<usize, Error> {
+    if stream.encrypted {
+        return Err(Error::Encrypted);
+    }
     let capacity = buf.len() as u64;
     let within = |end: u64| end.saturating_sub(offset).min(capacity) as usize;
     let data = match &stream.content {
@@ -61,14 +66,19 @@ pub fn read_stream_range(
         }
         Content::NonResident(data) => data,
     };
-    if stream.encrypted {
-        return Err(Error::Encrypted);
+    // Sizes are signed on disk. Refusing a negative one leaves every offset computed below
+    // far from overflowing.
+    if data.data_size > i64::MAX as u64 {
+        return Err(Error::TooLarge(data.data_size));
     }
     let len = within(data.data_size);
     // Clusters past the valid data length are allocated but hold stale bytes.
     let (valid, tail) = buf[..len].split_at_mut(within(data.initialized_size).min(len));
     tail.fill(0);
-    if stream.compressed && data.compression_unit != 0 {
+    if valid.is_empty() {
+        return Ok(len);
+    }
+    if stream.compressed {
         read_compressed(reader, boot, data, offset, valid)?;
     } else {
         read_plain(reader, boot, data, offset, valid)?;
@@ -86,11 +96,17 @@ fn read_plain(
 ) -> Result<(), Error> {
     let cluster = u64::from(boot.cluster_size);
     let mut pos = offset;
-    let mut index = data.runs.partition_point(|run| run.vcn + run.clusters <= pos / cluster);
+    let mut index = data
+        .runs
+        .partition_point(|run| run.vcn + run.clusters <= pos / cluster);
     while !buf.is_empty() {
         let vcn = pos / cluster;
         let unmapped = Error::Unmapped { vcn };
-        let run = data.runs.get(index).filter(|run| run.vcn <= vcn).ok_or(unmapped)?;
+        let run = data
+            .runs
+            .get(index)
+            .filter(|run| run.vcn <= vcn)
+            .ok_or(unmapped)?;
         let skip = pos - run.vcn * cluster;
         let len = (run.clusters.saturating_mul(cluster) - skip).min(buf.len() as u64) as usize;
         let (head, rest) = buf.split_at_mut(len);
@@ -115,7 +131,10 @@ fn read_run(
     buf: &mut [u8],
 ) -> Result<(), Error> {
     // A run that leaves the volume is corrupt; following it would read someone else's data.
-    if lcn.checked_add(run.clusters).is_none_or(|end| end > boot.total_clusters()) {
+    if lcn
+        .checked_add(run.clusters)
+        .is_none_or(|end| end > boot.total_clusters())
+    {
         return Err(Error::OutOfVolume { lcn });
     }
     let offset = lcn * u64::from(boot.cluster_size) + skip;
@@ -125,7 +144,7 @@ fn read_run(
 /// Fills `buf` from a compressed stream, one compression unit at a time.
 ///
 /// How a unit is stored shows in its runs: all holes means zeroes, no hole means the data was
-/// incompressible and is stored as is, and anything in between is LZNT1 in the leading clusters.
+/// incompressible and is stored as is, and clusters followed by holes are LZNT1.
 fn read_compressed(
     reader: &dyn BlockReader,
     boot: &BootSector,
@@ -136,40 +155,59 @@ fn read_compressed(
     if data.compression_unit != COMPRESSION_UNIT {
         return Err(Error::CompressionUnit(data.compression_unit));
     }
+    // NTFS compresses nothing on larger clusters, which caps a unit at 64 KiB.
+    if boot.cluster_size > 4096 {
+        return Err(Error::CompressedClusterSize(boot.cluster_size));
+    }
     let cluster = u64::from(boot.cluster_size);
     let unit_clusters = 1 << COMPRESSION_UNIT;
-    let unit_len = (unit_clusters * cluster) as usize;
-    let (mut stored, mut unit) = (vec![0; unit_len], vec![0; unit_len]);
+    let unit_len = unit_clusters * cluster;
+    let (mut stored, mut unit) = (zeroed(unit_len)?, zeroed(unit_len)?);
     let mut pos = offset;
     while !buf.is_empty() {
-        let start = pos - pos % unit_len as u64;
-        let (first, end) = (start / cluster, start / cluster + unit_clusters);
+        let start = pos - pos % unit_len;
+        let first = start / cluster;
         let (mut mapped, mut real) = (0, 0);
-        for run in &data.runs[data.runs.partition_point(|run| run.vcn + run.clusters <= first)..] {
-            let overlap = (run.vcn + run.clusters).min(end).saturating_sub(run.vcn.max(first));
+        for run in &data.runs[data
+            .runs
+            .partition_point(|run| run.vcn + run.clusters <= first)..]
+        {
+            let end = (run.vcn + run.clusters).min(first + unit_clusters);
+            let overlap = end.saturating_sub(run.vcn.max(first));
             if overlap == 0 {
                 break;
             }
+            if run.lcn.is_some() {
+                // Stored clusters lead their unit: NTFS writes none behind a hole.
+                if real != mapped {
+                    return Err(Error::CompressionLayout { vcn: first });
+                }
+                real += overlap;
+            }
             mapped += overlap;
-            real += if run.lcn.is_some() { overlap } else { 0 };
         }
 
         let skip = (pos - start) as usize;
-        let (head, rest) = buf.split_at_mut(buf.len().min(unit_len - skip));
-        if real == 0 && mapped != 0 {
+        let (head, rest) = buf.split_at_mut(buf.len().min(unit_len as usize - skip));
+        // A unit cut short by missing runs must not pass for one padded with holes.
+        if (skip + head.len()) as u64 > mapped * cluster {
+            return Err(Error::Unmapped {
+                vcn: first + mapped,
+            });
+        }
+        if real == 0 {
             head.fill(0);
         } else {
-            let stored = &mut stored[..(mapped * cluster) as usize];
+            let stored = &mut stored[..(real * cluster) as usize];
             read_plain(reader, boot, data, start, stored)?;
             let plain = if real == mapped {
                 &*stored
             } else {
                 unit.fill(0);
-                lznt1::decompress(&stored[..(real * cluster) as usize], &mut unit)?;
+                lznt1::decompress(stored, &mut unit)?;
                 &unit
             };
-            let unmapped = Error::Unmapped { vcn: first + mapped };
-            head.copy_from_slice(plain.get(skip..skip + head.len()).ok_or(unmapped)?);
+            head.copy_from_slice(&plain[skip..skip + head.len()]);
         }
         pos += head.len() as u64;
         buf = rest;

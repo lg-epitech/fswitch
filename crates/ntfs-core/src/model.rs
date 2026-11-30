@@ -1,9 +1,10 @@
 //! The canonical in-memory view of a volume.
 
 use crate::attr::{
-    AttrType, FileName, ReparsePoint, StandardInformation, Stream, VolumeInformation, WslMetadata,
+    AttrType, Content, FileName, Namespace, NtfsName, ReparsePoint, StandardInformation, Stream,
+    VolumeInformation, WslMetadata,
 };
-use crate::stream::{read_stream_range, zeroed};
+use crate::stream::read_stream_range;
 use crate::{
     BlockReader, BootSector, ClusterBitmap, Diagnostic, Error, Hibernation, LogFileState, logfile,
     mft,
@@ -35,23 +36,39 @@ pub struct File {
 impl File {
     /// Finds a stream by type and name; the default stream's name is empty.
     pub fn stream(&self, ty: AttrType, name: &str) -> Option<&Stream> {
-        self.streams.iter().find(|stream| stream.ty == ty && stream.name == *name)
+        self.streams
+            .iter()
+            .find(|stream| stream.ty == ty && stream.name == *name)
+    }
+
+    /// The file's hard links: its names without the 8.3 aliases that only shadow one of them.
+    pub fn links(&self) -> impl Iterator<Item = &FileName> {
+        self.names
+            .iter()
+            .filter(|name| name.namespace != Namespace::Dos)
     }
 }
 
 /// Everything learned from one pass over a volume's metadata.
 ///
-/// The state fields are `None` when they could not be determined; `diagnostics` says why.
+/// The optional state fields are `None` when they could not be determined; `diagnostics` says
+/// why.
 #[derive(Debug)]
 pub struct VolumeModel {
     pub boot: BootSector,
     /// In-use files in ascending record order.
     pub files: Vec<File>,
+    /// `None` also when `$Bitmap` does not store a bit for every cluster: zeroes read from a
+    /// hole or from past its valid data would pass allocated clusters off as free.
     pub bitmap: Option<ClusterBitmap>,
     pub volume_info: Option<VolumeInformation>,
+    /// The volume label; `None` on a volume without a `$VOLUME_NAME`, which has none.
+    pub volume_name: Option<NtfsName>,
     pub logfile: Option<LogFileState>,
-    pub hibernation: Option<Hibernation>,
+    pub hibernation: Hibernation,
     pub diagnostics: Vec<Diagnostic>,
+    /// Bytes that the `$LogFile` restart pages span.
+    restart_len: u64,
 }
 
 impl VolumeModel {
@@ -67,43 +84,66 @@ impl VolumeModel {
             files,
             bitmap: None,
             volume_info: None,
+            volume_name: None,
             logfile: None,
-            hibernation: None,
+            hibernation: Hibernation::Unknown,
             diagnostics,
+            restart_len: logfile::DEFAULT_RESTART_LEN,
         };
 
         model.bitmap = model.inspect(BITMAP, AttrType::DATA, |stream| {
-            // Sized by the geometry: whatever padding the stream adds is of no interest.
-            let mut bitmap = zeroed(boot.total_clusters().div_ceil(8))?;
-            let read = read_stream_range(reader, &boot, stream, 0, &mut bitmap)?;
-            Ok(ClusterBitmap::from_bytes(&bitmap[..read], boot.total_clusters()))
+            ClusterBitmap::load(reader, &boot, stream)
         });
         model.volume_info = model.inspect(VOLUME, AttrType::VOLUME_INFORMATION, |stream| {
             let mut value = [0; 12];
             let read = read_stream_range(reader, &boot, stream, 0, &mut value)?;
             Ok(VolumeInformation::parse(&value[..read]))
         });
-        model.logfile = model.inspect(LOG_FILE, AttrType::DATA, |stream| {
+        let labelled = |file: &File| file.stream(AttrType::VOLUME_NAME, "").is_some();
+        if model.file(VOLUME).is_some_and(labelled) {
+            model.volume_name = model.inspect(VOLUME, AttrType::VOLUME_NAME, |stream| {
+                // A label is far too short to ever leave its record.
+                Ok(match &stream.content {
+                    Content::Resident(label) => Some(NtfsName::from_le_bytes(label)),
+                    Content::NonResident(_) => None,
+                })
+            });
+        }
+        let restart = model.inspect(LOG_FILE, AttrType::DATA, |stream| {
             logfile::state(reader, &boot, stream).map(Some)
         });
+        if let Some((state, restart_len)) = restart {
+            (model.logfile, model.restart_len) = (Some(state), restart_len);
+        }
         // Located through the MFT rather than the root index so that a damaged index cannot
         // hide a hibernated Windows.
         let is_hiberfil = |name: &FileName| {
             name.parent.record == ROOT && name.name.eq_ignore_ascii_case("hiberfil.sys")
         };
-        let hiberfil = model.files.iter().find(|file| file.names.iter().any(is_hiberfil));
+        let hiberfil = model
+            .files
+            .iter()
+            .find(|file| file.names.iter().any(is_hiberfil));
         model.hibernation = match hiberfil.map(|file| file.record) {
-            None => Some(Hibernation::Inactive),
-            Some(record) => model.inspect(record, AttrType::DATA, |stream| {
-                logfile::hibernation(reader, &boot, stream).map(Some)
-            }),
+            Some(record) => {
+                let header = model.inspect(record, AttrType::DATA, |stream| {
+                    logfile::hibernation(reader, &boot, stream)
+                });
+                header.unwrap_or(Hibernation::Unknown)
+            }
+            // The record that would have been found may be one of those lost to damage.
+            None if model.diagnostics.iter().any(Diagnostic::hides_files) => Hibernation::Unknown,
+            None => Hibernation::Inactive,
         };
         Ok(model)
     }
 
     /// Looks up a file by the record number of its base record.
     pub fn file(&self, record: u64) -> Option<&File> {
-        let index = self.files.binary_search_by_key(&record, |file| file.record).ok()?;
+        let index = self
+            .files
+            .binary_search_by_key(&record, |file| file.record)
+            .ok()?;
         Some(&self.files[index])
     }
 
@@ -118,7 +158,11 @@ impl VolumeModel {
         hasher.update(&buf);
 
         buf.resize(4 << 20, 0);
-        let sections = [(MFT, u64::MAX), (BITMAP, u64::MAX), (LOG_FILE, logfile::RESTART_AREA)];
+        let sections = [
+            (MFT, u64::MAX),
+            (BITMAP, u64::MAX),
+            (LOG_FILE, self.restart_len),
+        ];
         for (record, limit) in sections {
             let ty = AttrType::DATA;
             let stream = self.file(record).and_then(|file| file.stream(ty, ""));
@@ -152,6 +196,8 @@ impl VolumeModel {
                 Err(error) => Err(Diagnostic::UnreadableStream { record, ty, error }),
             },
         };
-        outcome.map_err(|diagnostic| self.diagnostics.push(diagnostic)).ok()
+        outcome
+            .map_err(|diagnostic| self.diagnostics.push(diagnostic))
+            .ok()
     }
 }

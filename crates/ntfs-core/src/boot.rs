@@ -27,13 +27,24 @@ pub enum BootError {
     NotNtfs,
     #[error("invalid boot sector: {field} is {value:#x}")]
     Invalid { field: &'static str, value: u64 },
+    #[error("volume spans {volume} bytes but its device holds only {device}")]
+    BeyondDevice { volume: u64, device: u64 },
 }
 
 impl BootSector {
     pub(crate) fn read(reader: &dyn BlockReader) -> Result<Self, Error> {
         let mut sector = [0; 512];
         reader.read_exact_at(0, &mut sector).map_err(Error::io(0))?;
-        Ok(Self::parse(&sector)?)
+        let boot = Self::parse(&sector)?;
+        // Every later allocation is sized from the geometry. Holding it to the device, which
+        // need only be larger by the backup boot sector, keeps a forged size from exhausting
+        // memory.
+        let volume = boot.total_sectors * u64::from(boot.bytes_per_sector);
+        let device = reader.len();
+        if volume > device {
+            return Err(BootError::BeyondDevice { volume, device }.into());
+        }
+        Ok(boot)
     }
 
     fn parse(sector: &[u8; 512]) -> Result<Self, BootError> {
@@ -43,7 +54,9 @@ impl BootSector {
             _ => return Err(BootError::NotNtfs),
         }
         let check = |valid: bool, field, value: u64| {
-            valid.then_some(()).ok_or(BootError::Invalid { field, value })
+            valid
+                .then_some(())
+                .ok_or(BootError::Invalid { field, value })
         };
         let u16_at = |at: usize| u16::from_le_bytes([sector[at], sector[at + 1]]);
         let u64_at = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| sector[at + i]));
@@ -84,10 +97,17 @@ impl BootSector {
         let mft_lcn = u64_at(0x30);
         check(mft_lcn < total_clusters, "$MFT cluster", mft_lcn)?;
         let mft_mirr_lcn = u64_at(0x38);
-        check(mft_mirr_lcn < total_clusters, "$MFTMirr cluster", mft_mirr_lcn)?;
+        check(
+            mft_mirr_lcn < total_clusters,
+            "$MFTMirr cluster",
+            mft_mirr_lcn,
+        )?;
 
         let record_size = |at: usize, field| {
-            let invalid = BootError::Invalid { field, value: sector[at].into() };
+            let invalid = BootError::Invalid {
+                field,
+                value: sector[at].into(),
+            };
             record_size(sector[at], cluster_size).ok_or(invalid)
         };
         Ok(Self {
@@ -112,13 +132,19 @@ impl BootSector {
     pub(crate) fn check_backup(&self, reader: &dyn BlockReader, diagnostics: &mut Vec<Diagnostic>) {
         let len = self.bytes_per_sector as usize;
         let offset = self.total_sectors * u64::from(self.bytes_per_sector);
-        if offset.checked_add(len as u64).is_none_or(|end| end > reader.len()) {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > reader.len())
+        {
             diagnostics.push(Diagnostic::BackupBootMissing { offset });
             return;
         }
         let (mut primary, mut backup) = (vec![0; len], vec![0; len]);
-        let read = (reader.read_exact_at(0, &mut primary).map_err(Error::io(0)))
-            .and_then(|()| reader.read_exact_at(offset, &mut backup).map_err(Error::io(offset)));
+        let read = (reader.read_exact_at(0, &mut primary).map_err(Error::io(0))).and_then(|()| {
+            reader
+                .read_exact_at(offset, &mut backup)
+                .map_err(Error::io(offset))
+        });
         match read {
             Err(error) => diagnostics.push(Diagnostic::BackupBootUnreadable(error)),
             Ok(()) if primary != backup => diagnostics.push(Diagnostic::BackupBootMismatch),
@@ -131,6 +157,7 @@ impl BootSector {
 /// is the negated log2 of a byte count.
 fn record_size(raw: u8, cluster_size: u32) -> Option<u32> {
     let size = match raw.cast_signed() {
+        0 => return None,
         clusters @ 1.. => u32::from(clusters.unsigned_abs()).checked_mul(cluster_size)?,
         shift => 1u32.checked_shl(shift.unsigned_abs().into())?,
     };

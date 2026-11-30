@@ -6,7 +6,10 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// Thread-safe positioned reads from a block device or volume image.
-#[expect(clippy::len_without_is_empty, reason = "an empty device is not a useful notion")]
+#[expect(
+    clippy::len_without_is_empty,
+    reason = "an empty device is not a useful notion"
+)]
 pub trait BlockReader: Send + Sync {
     /// Reads up to `buf.len()` bytes at `offset`; `Ok(0)` means end of device.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
@@ -63,7 +66,9 @@ pub struct MemReader(pub Vec<u8>);
 
 impl BlockReader for MemReader {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let available = usize::try_from(offset).ok().and_then(|start| self.0.get(start..));
+        let available = usize::try_from(offset)
+            .ok()
+            .and_then(|start| self.0.get(start..));
         let available = available.unwrap_or_default();
         let n = buf.len().min(available.len());
         buf[..n].copy_from_slice(&available[..n]);

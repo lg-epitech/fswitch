@@ -12,6 +12,7 @@ impl AttrType {
     pub const STANDARD_INFORMATION: Self = Self(0x10);
     pub const ATTRIBUTE_LIST: Self = Self(0x20);
     pub const FILE_NAME: Self = Self(0x30);
+    pub const VOLUME_NAME: Self = Self(0x60);
     pub const VOLUME_INFORMATION: Self = Self(0x70);
     pub const DATA: Self = Self(0x80);
     pub const INDEX_ROOT: Self = Self(0x90);
@@ -37,7 +38,10 @@ pub struct FileRef {
 
 impl FileRef {
     pub(crate) fn from_raw(raw: u64) -> Self {
-        Self { record: raw & 0xFFFF_FFFF_FFFF, sequence: (raw >> 48) as u16 }
+        Self {
+            record: raw & 0xFFFF_FFFF_FFFF,
+            sequence: (raw >> 48) as u16,
+        }
     }
 }
 
@@ -54,12 +58,21 @@ pub enum NameError {
     ForbiddenChar(char),
     #[error("name takes {0} bytes in UTF-8, over the 255-byte limit")]
     TooLong(usize),
+    #[error("name is empty, `.` or `..`")]
+    Reserved,
 }
 
 impl NtfsName {
     /// `bytes` holds little-endian code units; a trailing odd byte is ignored.
     pub(crate) fn from_le_bytes(bytes: &[u8]) -> Self {
-        Self(bytes.as_chunks().0.iter().map(|&unit| u16::from_le_bytes(unit)).collect())
+        Self(
+            bytes
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&unit| u16::from_le_bytes(unit))
+                .collect(),
+        )
     }
 
     pub fn units(&self) -> &[u16] {
@@ -67,6 +80,8 @@ impl NtfsName {
     }
 
     /// Converts the name to a Linux path component, or reports why no lossless form exists.
+    ///
+    /// The root directory names itself `.`, so it has to be recognised by its record number.
     pub fn to_path_component(&self) -> Result<String, NameError> {
         let name: String = char::decode_utf16(self.0.iter().copied())
             .collect::<Result<_, _>>()
@@ -77,12 +92,20 @@ impl NtfsName {
         if name.len() > 255 {
             return Err(NameError::TooLong(name.len()));
         }
+        // Joined to a path, these would name the parent's parent, the parent or nothing at all.
+        if matches!(name.as_str(), "" | "." | "..") {
+            return Err(NameError::Reserved);
+        }
         Ok(name)
     }
 
     pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
         let lower = |unit: u16| u8::try_from(unit).map_or(unit, |c| c.to_ascii_lowercase().into());
-        self.0.iter().copied().map(lower).eq(other.encode_utf16().map(lower))
+        self.0
+            .iter()
+            .copied()
+            .map(lower)
+            .eq(other.encode_utf16().map(lower))
     }
 }
 
@@ -132,7 +155,7 @@ pub struct NonResident {
     /// Valid data length: bytes from here to `data_size` read as zeroes.
     pub initialized_size: u64,
     /// Log2 of the compression unit in clusters; zero when the stream is not compressed.
-    pub compression_unit: u8,
+    pub compression_unit: u16,
 }
 
 impl Stream {
@@ -141,6 +164,17 @@ impl Stream {
         match &self.content {
             Content::Resident(data) => data.len() as u64,
             Content::NonResident(data) => data.data_size,
+        }
+    }
+
+    /// The part of the logical size that the stream can back: a resident value in full, a
+    /// non-resident one as far as its runs reach.
+    pub(crate) fn backed_size(&self, cluster_size: u32) -> u64 {
+        match &self.content {
+            Content::Resident(data) => data.len() as u64,
+            Content::NonResident(data) => data
+                .data_size
+                .min(data.clusters().saturating_mul(cluster_size.into())),
         }
     }
 }
@@ -202,7 +236,9 @@ impl FileName {
             3 => Namespace::Win32AndDos,
             _ => return None,
         };
-        let name = value.get(0x42..)?.get(..2 * usize::from(*value.get(0x40)?))?;
+        let name = value
+            .get(0x42..)?
+            .get(..2 * usize::from(*value.get(0x40)?))?;
         Some(Self {
             parent: FileRef::from_raw(le::u64(value, 0)?),
             namespace,
@@ -244,14 +280,23 @@ pub enum ReparseKind {
 impl ReparsePoint {
     pub(crate) fn parse(value: &[u8]) -> Option<Self> {
         let tag = le::u32(value, 0)?;
-        let data = value.get(8..)?.get(..usize::from(le::u16(value, 4)?))?;
+        // Tags without the Microsoft bit put the 16-byte GUID of their owner ahead of the data.
+        let header = if tag & 0x8000_0000 == 0 { 24 } else { 8 };
+        let data = value
+            .get(header..)?
+            .get(..usize::from(le::u16(value, 4)?))?;
         let kind = match tag {
             0xA000_000C => ReparseKind::Symlink {
                 target: substitute_name(data, 12)?,
                 relative: le::u32(data, 8)? & 1 != 0,
             },
-            0xA000_0003 => ReparseKind::Junction { target: substitute_name(data, 8)? },
-            0xA000_001D => ReparseKind::WslSymlink { target: data.get(4..)?.into() },
+            0xA000_0003 => ReparseKind::Junction {
+                target: substitute_name(data, 8)?,
+            },
+            // The target follows a version word, of which WSL has only ever written one.
+            0xA000_001D => ReparseKind::WslSymlink {
+                target: data.strip_prefix(&2u32.to_le_bytes())?.into(),
+            },
             0x8000_0017 => ReparseKind::Wof,
             0x8000_0013 => ReparseKind::Dedup,
             // IO_REPARSE_TAG_CLOUD and its fifteen numbered variants.
@@ -264,8 +309,17 @@ impl ReparsePoint {
 
 /// Extracts the substitute name of a symlink or junction whose path buffer starts at `buffer`.
 fn substitute_name(data: &[u8], buffer: usize) -> Option<NtfsName> {
-    let (offset, len) = (usize::from(le::u16(data, 0)?), usize::from(le::u16(data, 2)?));
-    Some(NtfsName::from_le_bytes(data.get(buffer + offset..)?.get(..len)?))
+    let (offset, len) = (
+        usize::from(le::u16(data, 0)?),
+        usize::from(le::u16(data, 2)?),
+    );
+    // UTF-16 code units neither start nor end on an odd byte.
+    if offset % 2 != 0 || len % 2 != 0 {
+        return None;
+    }
+    Some(NtfsName::from_le_bytes(
+        data.get(buffer + offset..)?.get(..len)?,
+    ))
 }
 
 /// Linux ownership and mode that WSL stores in `$EA`; each part is optional.
@@ -281,24 +335,31 @@ impl WslMetadata {
     pub(crate) fn parse(mut ea: &[u8]) -> Option<Self> {
         let mut wsl = Self::default();
         while !ea.is_empty() {
-            let next = le::u32(ea, 0)? as usize;
-            let name_len = usize::from(*ea.get(5)?);
-            let name = ea.get(8..8 + name_len)?;
-            // The value follows the name's NUL terminator.
-            let value = ea.get(9 + name_len..)?.get(..usize::from(le::u16(ea, 6)?))?;
-            let field = match name {
-                b"$LXUID" => Some(&mut wsl.uid),
-                b"$LXGID" => Some(&mut wsl.gid),
-                b"$LXMOD" => Some(&mut wsl.mode),
-                _ => None,
+            // The last entry has no successor and runs to the end of the value.
+            let (entry, rest) = match le::u32(ea, 0)? as usize {
+                0 => (ea, &[][..]),
+                next => ea.split_at_checked(next)?,
             };
-            if let Some(field) = field {
-                *field = Some(le::u32(value, 0)?);
+            let (name, value) = entry
+                .get(8..)?
+                .split_at_checked(usize::from(*entry.get(5)?))?;
+            // The value follows the name's NUL terminator, and both lie within the entry.
+            let value = value
+                .strip_prefix(&[0])?
+                .get(..usize::from(le::u16(entry, 6)?))?;
+            let fields = [
+                ("$LXUID", &mut wsl.uid),
+                ("$LXGID", &mut wsl.gid),
+                ("$LXMOD", &mut wsl.mode),
+            ];
+            // EA names compare without regard to case.
+            let field = fields
+                .into_iter()
+                .find(|(known, _)| name.eq_ignore_ascii_case(known.as_bytes()));
+            if let Some((_, field)) = field {
+                *field = Some(u32::from_le_bytes(value.try_into().ok()?));
             }
-            if next == 0 {
-                break;
-            }
-            ea = ea.get(next..)?;
+            ea = rest;
         }
         Some(wsl)
     }
@@ -320,7 +381,11 @@ impl VolumeInformation {
     pub const MODIFIED_BY_CHKDSK: u16 = 0x8000;
 
     pub(crate) fn parse(value: &[u8]) -> Option<Self> {
-        Some(Self { major: *value.get(8)?, minor: *value.get(9)?, flags: le::u16(value, 10)? })
+        Some(Self {
+            major: *value.get(8)?,
+            minor: *value.get(9)?,
+            flags: le::u16(value, 10)?,
+        })
     }
 }
 
@@ -342,18 +407,34 @@ mod tests {
         assert_eq!(plain.to_path_component().as_deref(), Ok("naïve 🦀.txt"));
 
         let lone_surrogate = name(&[0x61, 0xD83E, 0x62]);
-        assert_eq!(lone_surrogate.to_path_component(), Err(NameError::UnpairedSurrogate));
+        assert_eq!(
+            lone_surrogate.to_path_component(),
+            Err(NameError::UnpairedSurrogate)
+        );
         assert_eq!(lone_surrogate.to_string(), "a\u{FFFD}b");
 
         // Both are legal in the POSIX namespace.
         let slash = NtfsName::from_le_bytes(&utf16("a/b"));
-        assert_eq!(slash.to_path_component(), Err(NameError::ForbiddenChar('/')));
-        assert_eq!(name(&[0x61, 0]).to_path_component(), Err(NameError::ForbiddenChar('\0')));
+        assert_eq!(
+            slash.to_path_component(),
+            Err(NameError::ForbiddenChar('/'))
+        );
+        assert_eq!(
+            name(&[0x61, 0]).to_path_component(),
+            Err(NameError::ForbiddenChar('\0'))
+        );
 
         // 255 UTF-16 units is NTFS's limit, but each of these takes three bytes in UTF-8.
         let wide = |count| NtfsName::from_le_bytes(&utf16(&"€".repeat(count)));
         assert_eq!(wide(85).to_path_component().map(|name| name.len()), Ok(255));
         assert_eq!(wide(86).to_path_component(), Err(NameError::TooLong(258)));
+
+        // Legal in the POSIX namespace too, but each would step outside its directory.
+        for reserved in ["", ".", ".."] {
+            let reserved = NtfsName::from_le_bytes(&utf16(reserved));
+            assert_eq!(reserved.to_path_component(), Err(NameError::Reserved));
+        }
+        assert_eq!(name(&[0x2E; 3]).to_path_component().as_deref(), Ok("..."));
     }
 
     fn reparse(tag: u32, data: &[u8]) -> Vec<u8> {
@@ -377,29 +458,113 @@ mod tests {
         let target = |text| NtfsName::from_le_bytes(&utf16(text));
 
         let symlink = reparse(0xA000_000C, &link("..\\shared", "shared", Some(1)));
-        let expected = ReparseKind::Symlink { target: target("..\\shared"), relative: true };
+        let expected = ReparseKind::Symlink {
+            target: target("..\\shared"),
+            relative: true,
+        };
         assert_eq!(kind(&symlink), Some(expected));
         let symlink = reparse(0xA000_000C, &link("\\??\\C:\\Users", "C:\\Users", Some(0)));
-        let expected = ReparseKind::Symlink { target: target("\\??\\C:\\Users"), relative: false };
+        let expected = ReparseKind::Symlink {
+            target: target("\\??\\C:\\Users"),
+            relative: false,
+        };
         assert_eq!(kind(&symlink), Some(expected));
         let junction = reparse(0xA000_0003, &link("\\??\\D:\\data", "D:\\data", None));
         assert_eq!(
             kind(&junction),
-            Some(ReparseKind::Junction { target: target("\\??\\D:\\data") })
+            Some(ReparseKind::Junction {
+                target: target("\\??\\D:\\data")
+            })
         );
 
-        assert_eq!(kind(&reparse(0x8000_0017, &[0; 16])), Some(ReparseKind::Wof));
+        assert_eq!(
+            kind(&reparse(0x8000_0017, &[0; 16])),
+            Some(ReparseKind::Wof)
+        );
         assert_eq!(kind(&reparse(0x8000_0013, &[])), Some(ReparseKind::Dedup));
         assert_eq!(kind(&reparse(0x9000_001A, &[])), Some(ReparseKind::Cloud));
         assert_eq!(kind(&reparse(0x9000_601A, &[])), Some(ReparseKind::Cloud));
         // An AF_UNIX socket: a tag the engine has no use for keeps its number.
-        let socket = ReparsePoint { tag: 0x8000_0023, kind: ReparseKind::Unknown };
-        assert_eq!(ReparsePoint::parse(&reparse(0x8000_0023, &[])), Some(socket));
+        let socket = ReparsePoint {
+            tag: 0x8000_0023,
+            kind: ReparseKind::Unknown,
+        };
+        assert_eq!(
+            ReparsePoint::parse(&reparse(0x8000_0023, &[])),
+            Some(socket)
+        );
 
-        // A substitute name that runs past the buffer, and a buffer shorter than its header says.
+        // A third-party tag keeps its owner's GUID between the header and the data.
+        let third_party = [
+            &reparse(0x0000_0BAD, &[0xAA; 3])[..8],
+            &[0x11; 16],
+            &[0xAA; 3],
+        ]
+        .concat();
+        assert_eq!(kind(&third_party), Some(ReparseKind::Unknown));
+        assert_eq!(
+            kind(&third_party[..26]),
+            None,
+            "data cut short behind the GUID"
+        );
+
+        let wsl = |version: u32| {
+            reparse(
+                0xA000_001D,
+                &[&version.to_le_bytes()[..], b"../lib"].concat(),
+            )
+        };
+        assert_eq!(
+            kind(&wsl(2)),
+            Some(ReparseKind::WslSymlink {
+                target: (*b"../lib").into()
+            })
+        );
+        assert_eq!(kind(&wsl(3)), None, "unknown layout version");
+
+        // A substitute name that runs past the buffer, one that is not whole UTF-16 units, and
+        // a buffer shorter than its header says.
         let mut overlong = link("target", "", Some(0));
         overlong[2] = 200;
         assert_eq!(kind(&reparse(0xA000_000C, &overlong)), None);
+        let mut odd = link("target", "", Some(0));
+        odd[2] -= 1;
+        assert_eq!(kind(&reparse(0xA000_000C, &odd)), None);
         assert_eq!(kind(&reparse(0x8000_0017, &[0; 16])[..20]), None);
+    }
+
+    #[test]
+    fn picks_wsl_metadata_out_of_ea() {
+        // Offset to the next entry, flags, name length, value length, name, NUL, value.
+        let ea = |next: u8, name: &[u8], value: &[u8]| {
+            let header = [next, 0, 0, 0, 0, name.len() as u8, value.len() as u8, 0];
+            let mut entry = [&header[..], name, &[0], value].concat();
+            entry.resize(usize::from(next).max(entry.len()), 0);
+            entry
+        };
+        let uid = 1000u32.to_le_bytes();
+        let both = [ea(24, b"user.other", &[1]), ea(0, b"$lxuid", &uid)].concat();
+        let expected = WslMetadata {
+            uid: Some(1000),
+            gid: None,
+            mode: None,
+        };
+        assert_eq!(
+            WslMetadata::parse(&both),
+            Some(expected),
+            "names match in any case"
+        );
+
+        assert_eq!(
+            WslMetadata::parse(&ea(0, b"$LXUID", &uid[..2])),
+            None,
+            "short value"
+        );
+        let mut unterminated = ea(0, b"$LXUID", &uid);
+        unterminated[8 + 6] = b'!';
+        assert_eq!(WslMetadata::parse(&unterminated), None);
+        // The value may not spill into the entry that follows.
+        let spilling = [ea(16, b"$LXUID", &uid), ea(0, b"$LXGID", &uid)].concat();
+        assert_eq!(WslMetadata::parse(&spilling), None);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::{AttrType, BootError, FixupError, lznt1::Lznt1Error};
+use crate::{AttrType, BootError, FixupError, Lznt1Error};
 
 /// A failure that stops the current operation.
 #[derive(Debug, thiserror::Error)]
@@ -22,7 +22,11 @@ pub enum Error {
     #[error("stream is encrypted")]
     Encrypted,
     #[error("unsupported compression unit of 2^{0} clusters")]
-    CompressionUnit(u8),
+    CompressionUnit(u16),
+    #[error("NTFS defines no compression for {0}-byte clusters")]
+    CompressedClusterSize(u32),
+    #[error("compression unit at VCN {vcn} stores clusters after a hole")]
+    CompressionLayout { vcn: u64 },
     #[error(transparent)]
     Lznt1(#[from] Lznt1Error),
     #[error("stream of {0} bytes is too large to load")]
@@ -54,24 +58,74 @@ pub enum Diagnostic {
     UnreadableRecord { record: u64, error: Error },
     #[error("MFT record {record} is damaged: {error}")]
     DamagedRecord { record: u64, error: RecordError },
+    #[error("MFT record {record} is allocated in $MFT's bitmap but holds no live record")]
+    MissingRecord { record: u64 },
+    #[error("$MFT is cut short: only its first {records} records can be scanned")]
+    TruncatedMft { records: u64 },
     #[error("MFT record {record}: attribute {ty} is malformed")]
     MalformedAttribute { record: u64, ty: AttrType },
     #[error("MFT record {record}: attribute {ty} is missing")]
     MissingStream { record: u64, ty: AttrType },
     #[error("MFT record {record}: attribute {ty} is unreadable: {error}")]
-    UnreadableStream { record: u64, ty: AttrType, error: Error },
-    #[error("MFT record {record}: extension record {extension} is missing or belongs elsewhere")]
-    MissingExtension { record: u64, extension: u64 },
+    UnreadableStream {
+        record: u64,
+        ty: AttrType,
+        error: Error,
+    },
+    #[error(
+        "MFT record {record}: $ATTRIBUTE_LIST places attribute {ty} from VCN {vcn} in record \
+         {holder}, which holds no such attribute of this file"
+    )]
+    UnmatchedListEntry {
+        record: u64,
+        ty: AttrType,
+        vcn: u64,
+        holder: u64,
+    },
     #[error("MFT record {record} extends record {base}, which does not list it")]
     OrphanExtension { record: u64, base: u64 },
     #[error("MFT record {record}: attribute {ty} has no extent ending at VCN {vcn}")]
     ExtentGap { record: u64, ty: AttrType, vcn: u64 },
+    #[error("MFT record {record}: attribute {ty} is present twice")]
+    DuplicateStream { record: u64, ty: AttrType },
+    #[error(
+        "MFT record {record}: attribute {ty} has sizes that contradict one another or its runs"
+    )]
+    InconsistentSizes { record: u64, ty: AttrType },
+    #[error("MFT record {record}: attribute {ty} has a run at LCN {lcn} that leaves the volume")]
+    RunOutOfVolume { record: u64, ty: AttrType, lcn: u64 },
     #[error("directory {directory}: {} is damaged: {error}", index_node(*.block))]
-    DamagedIndex { directory: u64, block: Option<u64>, error: IndexError },
+    DamagedIndex {
+        directory: u64,
+        block: Option<u64>,
+        error: IndexError,
+    },
+}
+
+impl Diagnostic {
+    /// Whether the damage could keep a file, or one of its names, out of the model.
+    pub(crate) fn hides_files(&self) -> bool {
+        let naming = |ty: &AttrType| matches!(*ty, AttrType::FILE_NAME | AttrType::ATTRIBUTE_LIST);
+        match self {
+            Self::UnreadableRecord { .. }
+            | Self::DamagedRecord { .. }
+            | Self::MissingRecord { .. }
+            | Self::TruncatedMft { .. } => true,
+            Self::MalformedAttribute { ty, .. } | Self::UnmatchedListEntry { ty, .. } => naming(ty),
+            // A stretch of `$MFT` itself, or an attribute list that could not be followed.
+            Self::UnreadableStream { record, ty, .. } => {
+                naming(ty) || (*record, *ty) == (0, AttrType::DATA)
+            }
+            _ => false,
+        }
+    }
 }
 
 fn index_node(block: Option<u64>) -> String {
-    block.map_or_else(|| "$INDEX_ROOT".into(), |block| format!("index block {block}"))
+    block.map_or_else(
+        || "$INDEX_ROOT".into(),
+        |block| format!("index block {block}"),
+    )
 }
 
 /// Why an MFT record was rejected.
@@ -98,6 +152,12 @@ pub enum IndexError {
     Fixup(#[from] FixupError),
     #[error("block carries another block's VCN")]
     WrongVcn,
+    #[error("index block size {0} differs from the volume's")]
+    BlockSize(u32),
+    #[error("the index allocation ends before the block does")]
+    Truncated,
+    #[error("the index bitmap ends before the block")]
+    Unlisted,
     #[error("malformed index entries")]
     Malformed,
 }

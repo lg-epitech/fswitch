@@ -1,7 +1,5 @@
 //! LZNT1, the compression format of NTFS compressed streams.
 
-use crate::le;
-
 /// Every chunk decompresses to at most this many bytes.
 const CHUNK: usize = 4096;
 
@@ -9,9 +7,11 @@ const CHUNK: usize = 4096;
 pub enum Lznt1Error {
     #[error("LZNT1 data is truncated")]
     Truncated,
+    #[error("LZNT1 chunk header lacks its signature")]
+    BadSignature,
     #[error("LZNT1 back-reference points before the start of its chunk")]
     BadReference,
-    #[error("LZNT1 chunk expands past its 4096-byte slot")]
+    #[error("LZNT1 data expands past its 4096-byte slot or the end of the output")]
     Overflow,
 }
 
@@ -19,18 +19,33 @@ pub enum Lznt1Error {
 ///
 /// Chunk `n` decompresses into `dst[n * 4096..]`. A chunk that yields fewer than 4096 bytes
 /// leaves the rest of its slot untouched, so a zeroed `dst` gives NTFS semantics. Decompression
-/// stops at a zero chunk header, at the end of `src`, or once `dst` is full.
-pub fn decompress(mut src: &[u8], dst: &mut [u8]) -> Result<usize, Lznt1Error> {
+/// stops at a zero chunk header or at the end of `src`; chunks that `dst` has no slot left for
+/// are an error.
+pub(crate) fn decompress(mut src: &[u8], dst: &mut [u8]) -> Result<usize, Lznt1Error> {
     let mut end = 0;
-    for (slot, out) in dst.chunks_mut(CHUNK).enumerate() {
-        let header = match le::u16(src, 0) {
-            None | Some(0) => break,
-            Some(header) => header,
+    let mut slots = dst.chunks_mut(CHUNK).enumerate();
+    loop {
+        let header = match *src {
+            // A lone zero is slack: compressed data may end a byte short of its last cluster.
+            [] | [0] => break,
+            [_] => return Err(Lznt1Error::Truncated),
+            [low, high, ..] => u16::from_le_bytes([low, high]),
         };
+        if header == 0 {
+            break;
+        }
+        if header & 0x7000 != 0x3000 {
+            return Err(Lznt1Error::BadSignature);
+        }
+        let (slot, out) = slots.next().ok_or(Lznt1Error::Overflow)?;
         let size = usize::from(header & 0x0FFF) + 1;
-        let (chunk, rest) = src[2..].split_at_checked(size).ok_or(Lznt1Error::Truncated)?;
+        let (chunk, rest) = src[2..]
+            .split_at_checked(size)
+            .ok_or(Lznt1Error::Truncated)?;
         let written = if header & 0x8000 == 0 {
-            out.get_mut(..size).ok_or(Lznt1Error::Overflow)?.copy_from_slice(chunk);
+            out.get_mut(..size)
+                .ok_or(Lznt1Error::Overflow)?
+                .copy_from_slice(chunk);
             size
         } else {
             decompress_chunk(chunk, out)?
@@ -119,24 +134,55 @@ mod tests {
         assert_eq!(&out[CHUNK..CHUNK + 4], b"raw!");
         assert_eq!(out[2 * CHUNK..][..expected.len()], expected);
         let written = TUNE.len() - 1 + 4 + expected.len(); // the tune ends in a NUL
-        assert_eq!(out.iter().filter(|&&byte| byte != 0).count(), written, "slots stay padded");
+        assert_eq!(
+            out.iter().filter(|&&byte| byte != 0).count(),
+            written,
+            "slots stay padded"
+        );
     }
 
     #[test]
     fn rejects_corrupt_input() {
         let mut out = [0; CHUNK];
         let cut = &TUNE_COMPRESSED[..40];
-        assert_eq!(decompress(cut, &mut out), Err(Lznt1Error::Truncated), "chunk cut short");
+        assert_eq!(
+            decompress(cut, &mut out),
+            Err(Lznt1Error::Truncated),
+            "chunk cut short"
+        );
         // Header promises three bytes: a flag byte, then a back-reference missing its half.
         let half = [0x02, 0xB0, 0x02, b'a', 0x00];
         assert_eq!(decompress(&half, &mut out), Err(Lznt1Error::Truncated));
         // A back-reference as the very first token has nothing to copy from.
         let dangling = [0x02, 0xB0, 0x01, 0x00, 0x00];
-        assert_eq!(decompress(&dangling, &mut out), Err(Lznt1Error::BadReference));
+        assert_eq!(
+            decompress(&dangling, &mut out),
+            Err(Lznt1Error::BadReference)
+        );
         // Reaching two bytes back after a single literal.
         let far = [0x03, 0xB0, 0x02, b'a', 0x00, 0x10];
         assert_eq!(decompress(&far, &mut out), Err(Lznt1Error::BadReference));
         // A valid chunk that does not fit the output it is given.
-        assert_eq!(decompress(&TUNE_COMPRESSED, &mut out[..100]), Err(Lznt1Error::Overflow));
+        assert_eq!(
+            decompress(&TUNE_COMPRESSED, &mut out[..100]),
+            Err(Lznt1Error::Overflow)
+        );
+        // Nor does a second chunk when the output ends with the first one's slot.
+        let two = [&TUNE_COMPRESSED[..], &TUNE_COMPRESSED].concat();
+        assert_eq!(decompress(&two, &mut out), Err(Lznt1Error::Overflow));
+
+        // Bits 12 to 14 of every chunk header read 0b011.
+        let unsigned = [0x02, 0x80, 0x00, b'a', b'b'];
+        assert_eq!(
+            decompress(&unsigned, &mut out),
+            Err(Lznt1Error::BadSignature)
+        );
+        // Half a header after the last chunk, unless it is the zero of ordinary slack.
+        let tail = |byte| [&TUNE_COMPRESSED[..], &[byte]].concat();
+        assert_eq!(
+            decompress(&tail(0x38), &mut out),
+            Err(Lznt1Error::Truncated)
+        );
+        assert_eq!(decompress(&tail(0), &mut out), Ok(TUNE.len()));
     }
 }
