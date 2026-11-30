@@ -1,0 +1,22 @@
+[package]
+name = "ext4-synth"
+description = "Write-once ext4 emitter: serializes a planned filesystem into free blocks and a header"
+keywords = ["ext4", "filesystem", "mkfs", "metadata-csum", "conversion"]
+categories = ["filesystem", "encoding"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ext4-plan = { path = "../ext4-plan", version = "0.1.0" }
+ntfs-core = { path = "../ntfs-core", version = "0.1.0" }
+
+[dev-dependencies]
+ntfs-ops = { path = "../ntfs-ops", version = "0.1.0" }
+testkit = { path = "../../testkit" }
+
+[lints]
+workspace = true

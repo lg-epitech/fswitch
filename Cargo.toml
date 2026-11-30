@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/fst", "crates/ntfs-core", "crates/ntfs-ops", "testkit"]
+members = [
+    "crates/ext4-plan",
+    "crates/ext4-synth",
+    "crates/fst",
+    "crates/ntfs-core",
+    "crates/ntfs-ops",
+    "testkit",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +26,11 @@ serde = { version = "1", features = ["derive"] }
 # 1.0.100 is the first with `Error::io_error_kind`.
 serde_json = "1.0.100"
 thiserror = "2"
+
+# Checksums over every block group of a volume of many TiB, as the tests have one, take
+# the better part of a minute unoptimized.
+[profile.dev.package.ext4-synth]
+opt-level = 2
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

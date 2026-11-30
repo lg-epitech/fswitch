@@ -1,9 +1,10 @@
 //! `fst`: native NTFS tooling for Linux. Inspects, audits, searches and salvages volumes
-//! without mounting them, and never writes to one.
+//! without mounting them, plans their conversion to ext4, and never writes to one.
 #![forbid(unsafe_code)]
 
 mod ntfs;
 mod source;
+mod target;
 
 use std::error::Error;
 use std::io::{self, BufWriter, Write};
@@ -15,6 +16,7 @@ use ntfs_core::FileReader;
 use ntfs_ops::{FileTime, InspectTarget};
 
 use crate::source::SourceFs;
+use crate::target::TargetFs;
 
 /// What `fst` exits with when it has nothing to complain about.
 const OK: u8 = 0;
@@ -104,6 +106,54 @@ enum Command {
         #[arg(long)]
         include_system: bool,
     },
+    /// Convert a volume to another filesystem in place
+    Migrate {
+        #[command(subcommand)]
+        step: Migrate,
+    },
+}
+
+/// The steps of a conversion, of which only the one that writes nothing exists so far.
+#[derive(Subcommand)]
+enum Migrate {
+    /// Work out what a conversion would do and cost, without writing a byte
+    Plan(Plan),
+}
+
+#[derive(Args)]
+struct Plan {
+    #[command(flatten)]
+    source: Source,
+    /// Filesystem to convert to
+    #[arg(long, value_enum, value_name = "FS", default_value_t = TargetFs::Ext4)]
+    to: TargetFs,
+    /// Owner of whatever has none from WSL
+    #[arg(long, default_value_t = 0)]
+    uid: u32,
+    /// Group of whatever has none from WSL
+    #[arg(long, default_value_t = 0)]
+    gid: u32,
+    /// Permission bits to withhold from whatever has no mode from WSL
+    #[arg(long, value_name = "OCTAL", default_value = "022", value_parser = umask)]
+    umask: u16,
+    /// Leave out the Zone.Identifier streams that browsers attach to downloads
+    #[arg(long)]
+    drop_zone_identifier: bool,
+    /// Leave out every alternate data stream
+    #[arg(long)]
+    drop_ads: bool,
+    /// Carry over the page, swap and hibernation files and System Volume Information too
+    #[arg(long)]
+    include_system: bool,
+    /// Have the new filesystem avoid the clusters that $BadClus lists, instead of refusing
+    #[arg(long)]
+    map_bad_blocks: bool,
+}
+
+fn umask(text: &str) -> Result<u16, &'static str> {
+    let mask = u16::from_str_radix(text, 8).ok();
+    mask.filter(|&mask| mask <= 0o777)
+        .ok_or("expected permission bits in octal, such as 022")
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -120,6 +170,9 @@ impl Command {
             | Self::Du { source, .. }
             | Self::Inspect { source, .. }
             | Self::Salvage { source, .. } => source,
+            Self::Migrate {
+                step: Migrate::Plan(plan),
+            } => &plan.source,
         }
     }
 }

@@ -19,6 +19,9 @@ pub struct Node {
     /// Index into [`VolumeModel::files`]. `None` for the directories made up under
     /// `lost+found`, and for a root directory whose record is lost.
     pub file: Option<usize>,
+    /// Which of the file's [`names`](ntfs_core::File::names) this is. `None` wherever `file`
+    /// is, for the root, and for a file that has no name at all.
+    pub link: Option<usize>,
     /// The node of the directory that holds this name; the root is its own parent.
     pub parent: usize,
     /// The name, for display: unpaired surrogates and control characters read U+FFFD.
@@ -59,12 +62,12 @@ impl PathIndex {
             }
             // An 8.3 alias is no path of its own, unless damage left the file nothing else.
             let aliases_only = entry.links().next().is_none();
-            let names = entry.names.iter();
-            let names = names.filter(|name| aliases_only || name.namespace != Namespace::Dos);
-            links.extend(names.map(|name| Link {
-                parent: name.parent,
+            let names = entry.names.iter().enumerate();
+            let names = names.filter(|(_, name)| aliases_only || name.namespace != Namespace::Dos);
+            links.extend(names.map(|(name, link)| Link {
+                parent: link.parent,
                 file,
-                name: &name.name,
+                name,
             }));
         }
         // Stable, so that the names within a directory keep the order of their records.
@@ -81,6 +84,7 @@ impl PathIndex {
             index: Self {
                 nodes: vec![Node {
                     file: root,
+                    link: None,
                     parent: 0,
                     name: String::new(),
                     is_directory: true,
@@ -168,18 +172,19 @@ impl PathIndex {
     }
 }
 
-/// One `$FILE_NAME` to place: a name of `file` in the directory that `parent` refers to.
+/// One `$FILE_NAME` to place: the name of `file` at index `name`, which lies in the directory
+/// that `parent` refers to.
 #[derive(Clone, Copy)]
-struct Link<'a> {
+struct Link {
     parent: FileRef,
     file: usize,
-    name: &'a NtfsName,
+    name: usize,
 }
 
 struct Builder<'a> {
     model: &'a VolumeModel,
     /// Every name on the volume, sorted by the record of the directory it lies in.
-    links: Vec<Link<'a>>,
+    links: Vec<Link>,
     /// Which links have been dealt with.
     placed: Vec<bool>,
     /// Which directories have a node. Each gets only one, or paths would never end.
@@ -241,8 +246,9 @@ impl Builder<'_> {
         let system = self.index.nodes[parent].system || file.record < FIRST_USER_RECORD;
         Some(self.push(Node {
             file: Some(link.file),
+            link: Some(link.name),
             parent,
-            name: display(link.name),
+            name: display(&file.names[link.name].name),
             is_directory: file.is_directory,
             system,
         }))
@@ -252,6 +258,7 @@ impl Builder<'_> {
     fn holder(&mut self, parent: usize, name: String) -> usize {
         self.push(Node {
             file: None,
+            link: None,
             parent,
             name,
             is_directory: true,
@@ -293,6 +300,7 @@ impl Builder<'_> {
             let parent = self.lost_found();
             let node = self.push(Node {
                 file: Some(file),
+                link: None,
                 parent,
                 name: format!("#{}", entry.record),
                 is_directory: entry.is_directory,

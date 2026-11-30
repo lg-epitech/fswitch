@@ -34,10 +34,12 @@ pub fn tool(name: &str, args: &[&str]) -> Vec<u8> {
 /// Formats a volume in a new file at `image`. On one that compresses, ntfs-3g stores
 /// every file it writes LZNT1-compressed.
 pub fn mkntfs(image: &Path, cluster: usize, compress: bool) {
-    fs::File::create(image)
-        .unwrap()
-        .set_len(IMAGE_SIZE)
-        .unwrap();
+    format(image, IMAGE_SIZE, cluster, compress);
+}
+
+/// [`mkntfs`] for a volume of `size` bytes, less the sector that the backup boot sector takes.
+pub fn format(image: &Path, size: u64, cluster: usize, compress: bool) {
+    fs::File::create(image).unwrap().set_len(size).unwrap();
     let (cluster, image) = (cluster.to_string(), image.to_str().unwrap());
     let mut args = vec![
         "-F", "-q", "-f", "-s", "512", "-p", "0", "-H", "0", "-S", "0", "-L", LABEL, "-c", &cluster,
@@ -171,22 +173,25 @@ pub fn resident(ty: u32, name: &str, value: &[u8]) -> Vec<u8> {
     attribute
 }
 
+/// The fewest bytes that hold `value` as a signed integer, but no fewer than `least`.
+fn signed(value: i64, least: usize) -> Vec<u8> {
+    let spare = (value ^ value >> 63).leading_zeros() as usize - 1;
+    value.to_le_bytes()[..(8 - spare / 8).max(least)].to_vec()
+}
+
 /// A non-resident, unnamed attribute of `size` bytes, of which the first `valid` were ever
 /// written. Each of `runs` is where its clusters start, `None` for a hole, and how many
-/// there are: fewer than 128, below LCN 32,768.
+/// there are.
 pub fn non_resident(ty: u32, runs: &[(Option<u64>, u64)], size: u64, valid: u64) -> Vec<u8> {
     let mut pairs = Vec::new();
     let mut previous = 0;
     for &(lcn, clusters) in runs {
-        match lcn {
-            // A one-byte length, and a two-byte offset from where the last run started.
-            Some(lcn) => {
-                pairs.extend([0x21, clusters as u8]);
-                pairs.extend((lcn as i16 - previous).to_le_bytes());
-                previous = lcn as i16;
-            }
-            None => pairs.extend([0x01, clusters as u8]),
-        }
+        // ntfs-3g takes a length for signed, like the offset from where the last run started.
+        let length = signed(clusters as i64, 1);
+        let offset = lcn.map_or_else(Vec::new, |lcn| signed(lcn as i64 - previous, 2));
+        pairs.push((offset.len() << 4 | length.len()) as u8);
+        pairs.extend([length, offset].concat());
+        previous = lcn.map_or(previous, |lcn| lcn as i64);
     }
     let clusters: u64 = runs.iter().map(|run| run.1).sum();
     // The terminator is the zero that the padding leaves behind the last pair.
@@ -346,8 +351,9 @@ pub fn install(volume: &mut MemReader, model: &VolumeModel, record: &[u8]) {
     write(volume, record_offset(model, number.into()), record);
 }
 
-/// The raw attributes of the record at byte `record` of the volume.
-fn attributes(volume: &MemReader, record: usize) -> Vec<Vec<u8>> {
+/// The raw attributes of the record at byte `record` of the volume, for a [`file_record`]
+/// that takes its place with some of them changed.
+pub fn attributes(volume: &MemReader, record: usize) -> Vec<Vec<u8>> {
     let mut record = volume.0[record..record + RECORD].to_vec();
     let field =
         |record: &[u8], at: usize| usize::from(u16::from_le_bytes([record[at], record[at + 1]]));
@@ -364,6 +370,39 @@ fn attributes(volume: &MemReader, record: usize) -> Vec<Vec<u8>> {
         at += len;
     }
     attributes
+}
+
+/// Rewrites the record of the file called `name` with its attributes as `change` leaves them.
+pub fn rewrite(
+    volume: &mut MemReader,
+    model: &VolumeModel,
+    name: &str,
+    change: impl FnOnce(&mut Vec<Vec<u8>>),
+) {
+    let file = named(model, name);
+    let at = record_offset(model, file.record);
+    let mut attributes = attributes(volume, at);
+    change(&mut attributes);
+    let mut record = file_record(file.record, 0, &attributes);
+    // The sequence number, the count of names and the flags stay what they were. None of
+    // them lies where the fixups do.
+    for kept in [16..20, 22..24] {
+        record[kept.clone()].copy_from_slice(&volume.0[at..][kept]);
+    }
+    install(volume, model, &record);
+}
+
+/// Has `$Bitmap` say that `clusters` are allocated, or free.
+pub fn mark(volume: &mut MemReader, model: &VolumeModel, clusters: Range<u64>, allocated: bool) {
+    let bitmap = stream_offset(model, 6, AttrType::DATA, "");
+    for cluster in clusters {
+        let (byte, bit) = (bitmap + cluster as usize / 8, 1 << (cluster % 8));
+        if allocated {
+            volume.0[byte] |= bit;
+        } else {
+            volume.0[byte] &= !bit;
+        }
+    }
 }
 
 /// Rewrites `$BadClus` so that its `$Bad` stream lists the cluster `lcn` as bad.
