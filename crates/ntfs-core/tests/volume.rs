@@ -1,0 +1,899 @@
+//! End-to-end tests on real volumes: formatted by `mkntfs`, populated by `ntfscp`, then damaged
+//! or extended with hand-built records for whatever those tools cannot produce.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
+
+use ntfs_core::lznt1::Lznt1Error;
+use ntfs_core::{
+    AttrType, BlockReader, BootError, Content, Diagnostic, Error, File, FileReader, FixupError,
+    Hibernation, IndexError, LogFileState, MemReader, RecordError, ReparseKind, Run,
+    VolumeInformation, VolumeModel, WslMetadata, read_directory, read_stream, read_stream_range,
+};
+
+const IMAGE_SIZE: u64 = 16 << 20;
+const CLUSTER: usize = 4096;
+const RECORD: usize = 1024;
+const ROOT: u64 = 5;
+/// Records 16 to 23 are reserved but unused on a fresh volume, leaving room for hand-built ones.
+const SPARE: u64 = 16;
+
+/// Runs one of the ntfs-3g tools and returns its standard output.
+fn tool(name: &str, args: &[&str]) -> String {
+    let output = Command::new(name).args(args).output().unwrap_or_else(|e| panic!("{name}: {e}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{name} {args:?} failed: {stderr}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+fn mkntfs(name: &str, cluster: usize) -> PathBuf {
+    let path = scratch(name);
+    fs::File::create(&path).unwrap().set_len(IMAGE_SIZE).unwrap();
+    let (cluster, image) = (cluster.to_string(), path.to_str().unwrap());
+    tool(
+        "mkntfs",
+        &["-F", "-q", "-f", "-s", "512", "-p", "0", "-H", "0", "-S", "0", "-c", &cluster, image],
+    );
+    path
+}
+
+/// Looks up numeric fields of `ntfsinfo -m`: ntfs-3g's independent reading of a volume.
+fn ntfsinfo(image: &Path) -> impl Fn(&str) -> u64 {
+    let report = tool("ntfsinfo", &["-m", image.to_str().unwrap()]);
+    move |field| {
+        let value = report.lines().find_map(|line| line.trim().strip_prefix(field));
+        let value = value.unwrap_or_else(|| panic!("ntfsinfo reports no {field:?}"));
+        value.trim_start_matches(':').split_whitespace().next().unwrap().parse().unwrap()
+    }
+}
+
+/// A copy of a fresh 4 KiB-cluster volume, for tests that go on to modify it.
+fn fresh() -> MemReader {
+    static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    MemReader(IMAGE.get_or_init(|| fs::read(mkntfs("fresh.img", CLUSTER)).unwrap()).clone())
+}
+
+fn open(volume: &dyn BlockReader) -> VolumeModel {
+    VolumeModel::open(volume).unwrap()
+}
+
+/// Bytes that are never zero, so that zeroes in a read can only come from the reader.
+fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    (0..len as u64)
+        .map(|i| ((seed + i).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8 | 1)
+        .collect()
+}
+
+fn find<'a>(model: &'a VolumeModel, name: &str) -> &'a File {
+    let named = |file: &&File| file.names.iter().any(|link| link.name == *name);
+    model.files.iter().find(named).unwrap_or_else(|| panic!("no file named {name}"))
+}
+
+fn record_offset(model: &VolumeModel, record: u64) -> usize {
+    (model.boot.mft_lcn * u64::from(model.boot.cluster_size)) as usize + record as usize * RECORD
+}
+
+/// Where on the volume the first cluster of a non-resident stream lives.
+fn stream_offset(model: &VolumeModel, record: u64, ty: AttrType, name: &str) -> usize {
+    let stream = model.file(record).unwrap().stream(ty, name).unwrap();
+    let Content::NonResident(data) = &stream.content else { panic!("stream is resident") };
+    (data.runs[0].lcn.unwrap() * u64::from(model.boot.cluster_size)) as usize
+}
+
+/// A volume with an unreadable byte range, like a disk with bad sectors.
+struct BadSectors {
+    volume: MemReader,
+    bad: Range<u64>,
+}
+
+impl BlockReader for BadSectors {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if offset < self.bad.end && self.bad.start < offset + buf.len() as u64 {
+            return Err(io::Error::other("bad sector"));
+        }
+        self.volume.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.volume.len()
+    }
+}
+
+// Builders for on-disk structures, written from the format documentation rather than by
+// inverting the parser.
+
+fn put<const N: usize>(buf: &mut [u8], at: usize, value: [u8; N]) {
+    buf[at..at + N].copy_from_slice(&value);
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn file_ref(record: u64, sequence: u16) -> u64 {
+    record | u64::from(sequence) << 48
+}
+
+/// Installs update sequence fixups in a record whose header already locates the array.
+fn protect(record: &mut [u8]) {
+    let array = usize::from(u16::from_le_bytes([record[4], record[5]]));
+    put(record, array, [0xA5, 0x5A]);
+    for end in (512..=record.len()).step_by(512) {
+        record.copy_within(end - 2..end, array + 2 * (end / 512));
+        record.copy_within(array..array + 2, end - 2);
+    }
+}
+
+fn resident(ty: u32, value: &[u8]) -> Vec<u8> {
+    let len = (0x18 + value.len()).next_multiple_of(8);
+    let mut attribute = vec![0; len];
+    put(&mut attribute, 0, ty.to_le_bytes());
+    put(&mut attribute, 4, (len as u32).to_le_bytes());
+    put(&mut attribute, 16, (value.len() as u32).to_le_bytes());
+    put(&mut attribute, 20, 0x18u16.to_le_bytes());
+    attribute[0x18..0x18 + value.len()].copy_from_slice(value);
+    attribute
+}
+
+/// One extent of a non-resident attribute mapping `vcns` with the mapping pairs `pairs`.
+/// `sizes` is allocated, data and initialized size, which only an attribute's first extent
+/// carries.
+fn non_resident(
+    ty: u32,
+    compressed: bool,
+    vcns: Range<u64>,
+    pairs: &[u8],
+    sizes: [u64; 3],
+) -> Vec<u8> {
+    // Compressed attributes have a longer header ending in their on-disk size.
+    let pairs_at = if compressed { 0x48 } else { 0x40 };
+    let len = (pairs_at + pairs.len() + 1).next_multiple_of(8);
+    let mut attribute = vec![0; len];
+    put(&mut attribute, 0, ty.to_le_bytes());
+    put(&mut attribute, 4, (len as u32).to_le_bytes());
+    attribute[8] = 1;
+    put(&mut attribute, 12, u16::from(compressed).to_le_bytes());
+    put(&mut attribute, 16, vcns.start.to_le_bytes());
+    put(&mut attribute, 24, (vcns.end - 1).to_le_bytes());
+    put(&mut attribute, 32, (pairs_at as u16).to_le_bytes());
+    attribute[34] = if compressed { 4 } else { 0 };
+    for (at, size) in [40, 48, 56].into_iter().zip(sizes) {
+        put(&mut attribute, at, size.to_le_bytes());
+    }
+    attribute[pairs_at..pairs_at + pairs.len()].copy_from_slice(pairs);
+    attribute
+}
+
+fn standard_information() -> Vec<u8> {
+    resident(0x10, &[0; 48])
+}
+
+fn file_name(parent: u64, name: &str) -> Vec<u8> {
+    let mut value = vec![0; 0x42];
+    put(&mut value, 0, parent.to_le_bytes());
+    value[0x40] = name.encode_utf16().count() as u8;
+    value[0x41] = 1; // Win32 namespace
+    value.extend(utf16(name));
+    resident(0x30, &value)
+}
+
+fn attribute_list_entry(ty: u32, lowest_vcn: u64, holder: u64) -> Vec<u8> {
+    let mut entry = vec![0; 0x20];
+    put(&mut entry, 0, ty.to_le_bytes());
+    put(&mut entry, 4, 0x20u16.to_le_bytes());
+    entry[7] = 0x1A;
+    put(&mut entry, 8, lowest_vcn.to_le_bytes());
+    put(&mut entry, 16, holder.to_le_bytes());
+    entry
+}
+
+/// An in-use NTFS 3.1 file record with sequence number 1; `base` is zero for a base record.
+fn file_record(number: u64, base: u64, attributes: &[Vec<u8>]) -> Vec<u8> {
+    let mut record = vec![0; RECORD];
+    put(&mut record, 0, *b"FILE");
+    put(&mut record, 4, 0x30u16.to_le_bytes());
+    put(&mut record, 6, 3u16.to_le_bytes());
+    put(&mut record, 16, 1u16.to_le_bytes());
+    put(&mut record, 18, 1u16.to_le_bytes());
+    put(&mut record, 20, 0x38u16.to_le_bytes());
+    put(&mut record, 22, 1u16.to_le_bytes());
+    put(&mut record, 28, (RECORD as u32).to_le_bytes());
+    put(&mut record, 32, base.to_le_bytes());
+    put(&mut record, 44, (number as u32).to_le_bytes());
+    let mut end = 0x38;
+    for attribute in attributes {
+        record[end..end + attribute.len()].copy_from_slice(attribute);
+        end += attribute.len();
+    }
+    put(&mut record, end, u32::MAX.to_le_bytes());
+    put(&mut record, 24, (end as u32 + 8).to_le_bytes());
+    protect(&mut record);
+    record
+}
+
+/// A `$LogFile` restart page whose restart area holds the given LSN, client list and flags.
+fn restart_page(lsn: u64, client_in_use: u16, flags: u16) -> Vec<u8> {
+    let mut page = vec![0; 4096];
+    put(&mut page, 0, *b"RSTR");
+    put(&mut page, 4, 0x1Eu16.to_le_bytes());
+    put(&mut page, 6, 9u16.to_le_bytes());
+    put(&mut page, 16, 4096u32.to_le_bytes());
+    put(&mut page, 20, 4096u32.to_le_bytes());
+    put(&mut page, 24, 0x30u16.to_le_bytes());
+    put(&mut page, 0x30, lsn.to_le_bytes());
+    put(&mut page, 0x3C, client_in_use.to_le_bytes());
+    put(&mut page, 0x3E, flags.to_le_bytes());
+    protect(&mut page);
+    page
+}
+
+fn write(volume: &mut MemReader, offset: usize, bytes: &[u8]) {
+    volume.0[offset..offset + bytes.len()].copy_from_slice(bytes);
+}
+
+#[test]
+fn parses_fresh_volumes() {
+    for cluster in [4096, 8192] {
+        let path = mkntfs(&format!("fresh-{cluster}.img"), cluster);
+        let info = ntfsinfo(&path);
+        let reader = FileReader::open(&path).unwrap();
+        let model = open(&reader);
+        // The backup boot sector, $MFTMirr and every record check out.
+        assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+
+        let boot = model.boot;
+        assert_eq!(boot.bytes_per_sector, 512);
+        assert_eq!(u64::from(boot.cluster_size), info("Cluster Size"));
+        assert_eq!(boot.cluster_size as usize, cluster);
+        assert_eq!(boot.total_sectors, IMAGE_SIZE / 512 - 1, "the last sector is the backup");
+        assert_eq!(boot.mft_lcn, info("LCN of Data Attribute for FILE_MFT"));
+        assert_eq!(boot.mft_mirr_lcn, info("LCN of Data Attribute for File_MFTMirr"));
+        assert_eq!(u64::from(boot.mft_record_size), info("MFT Record Size"));
+        assert_eq!(u64::from(boot.index_block_size), info("Index Block Size"));
+        assert_ne!(boot.volume_serial, 0);
+
+        let bitmap = model.bitmap.as_ref().unwrap();
+        assert_eq!(bitmap.clusters(), info("Volume Size in Clusters"));
+        assert_eq!(bitmap.clusters() - bitmap.allocated(), info("Free Clusters"));
+        assert!(bitmap.is_allocated(0) && bitmap.is_allocated(boot.mft_lcn));
+        let mut free = 0;
+        for extent in bitmap.free_extents() {
+            free += extent.end - extent.start;
+            assert!(!bitmap.is_allocated(extent.start) && !bitmap.is_allocated(extent.end - 1));
+            let maximal = |lcn| lcn >= bitmap.clusters() || bitmap.is_allocated(lcn);
+            assert!(maximal(extent.start.wrapping_sub(1)) && maximal(extent.end), "{extent:?}");
+        }
+        assert_eq!(free, info("Free Clusters"));
+
+        assert_eq!(model.volume_info, Some(VolumeInformation { major: 3, minor: 1, flags: 0 }));
+        assert_eq!(model.logfile, Some(LogFileState::Empty));
+        assert_eq!(model.hibernation, Some(Hibernation::Inactive));
+
+        // Sixteen system files plus $Extend's $Quota, $ObjId and $Reparse.
+        assert_eq!(model.files.len(), 19);
+        assert_eq!(find(&model, "$MFT").record, 0);
+        let root = model.file(ROOT).unwrap();
+        assert!(root.is_directory);
+        let created = root.standard_info.unwrap().created / 10_000_000 - 11_644_473_600;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert!((now - 3600..=now).contains(&created), "root created at {created}, now {now}");
+
+        let copy = MemReader(fs::read(&path).unwrap());
+        let fingerprint = model.fingerprint(&reader).unwrap();
+        assert_eq!(open(&copy).fingerprint(&copy).unwrap(), fingerprint);
+    }
+}
+
+#[test]
+fn reads_what_ntfs3g_wrote() {
+    for cluster in [4096, 8192] {
+        let path = mkntfs(&format!("populated-{cluster}.img"), cluster);
+        let image = path.to_str().unwrap();
+        let (big, small) = (pattern(1, 300_000), pattern(2, 120));
+        let (big_source, small_source) =
+            (scratch(&format!("big-{cluster}")), scratch(&format!("small-{cluster}")));
+        fs::write(&big_source, &big).unwrap();
+        fs::write(&small_source, &small).unwrap();
+        let (big_source, small_source) =
+            (big_source.to_str().unwrap(), small_source.to_str().unwrap());
+        tool("ntfscp", &["-q", image, big_source, "big.bin"]);
+        tool("ntfscp", &["-q", image, small_source, "small.txt"]);
+        tool("ntfscp", &["-q", "-N", "tag", image, small_source, "big.bin"]);
+        // Long names overflow the root's resident index into several index blocks.
+        for i in 0..24 {
+            let name = format!("{i:02}-{}", "long-name-".repeat(12));
+            tool("ntfscp", &["-q", image, small_source, &name]);
+        }
+
+        let reader = FileReader::open(&path).unwrap();
+        let model = open(&reader);
+        assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+        let bitmap = model.bitmap.as_ref().unwrap();
+        assert_eq!(bitmap.clusters() - bitmap.allocated(), ntfsinfo(&path)("Free Clusters"));
+
+        let file = find(&model, "big.bin");
+        assert_eq!(file.names[0].name.to_path_component().as_deref(), Ok("big.bin"));
+        assert_eq!(file.names[0].parent.record, ROOT);
+        let data = file.stream(AttrType::DATA, "").unwrap();
+        assert!(matches!(data.content, Content::NonResident(_)));
+        assert_eq!(read_stream(&reader, &model.boot, data).unwrap(), big);
+        let mut window = [0; 10_000];
+        let read = read_stream_range(&reader, &model.boot, data, 295_000, &mut window).unwrap();
+        assert_eq!(window[..read], big[295_000..], "a read past the end is cut short");
+        let tag = file.stream(AttrType::DATA, "tag").unwrap();
+        assert_eq!(read_stream(&reader, &model.boot, tag).unwrap(), small);
+
+        let data = find(&model, "small.txt").stream(AttrType::DATA, "").unwrap();
+        assert!(matches!(data.content, Content::Resident(_)));
+        assert_eq!(read_stream(&reader, &model.boot, data).unwrap(), small);
+
+        // The root index must list exactly the names whose $FILE_NAME points at the root.
+        let root = model.file(ROOT).unwrap();
+        assert!(root.stream(AttrType::INDEX_ALLOCATION, "$I30").is_some());
+        let mut diagnostics = Vec::new();
+        let entries = read_directory(&reader, &model.boot, root, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let indexed = entries.iter().map(|entry| (entry.file.record, entry.name.name.clone()));
+        let indexed: BTreeSet<_> = indexed.collect();
+        let children = model.files.iter().flat_map(|file| {
+            let links = file.names.iter().filter(|link| link.parent.record == ROOT);
+            links.map(|link| (file.record, link.name.clone()))
+        });
+        assert_eq!(indexed, children.collect());
+        assert_eq!(indexed.len(), entries.len(), "no name is indexed twice");
+
+        // Tear the first index block: it alone is lost, and reported.
+        let mut copy = MemReader(fs::read(&path).unwrap());
+        let block = stream_offset(&model, ROOT, AttrType::INDEX_ALLOCATION, "$I30");
+        copy.0[block + 510] ^= 0xFF;
+        let survivors = read_directory(&copy, &model.boot, root, &mut diagnostics);
+        assert!(
+            matches!(
+                diagnostics[..],
+                [Diagnostic::DamagedIndex {
+                    directory: ROOT,
+                    block: Some(0),
+                    error: IndexError::Fixup(FixupError::Mismatch { sector: 0, .. })
+                }]
+            ),
+            "{diagnostics:?}"
+        );
+        assert!(!survivors.is_empty() && survivors.len() < entries.len());
+        assert!(survivors.iter().all(|entry| entries.contains(entry)));
+    }
+}
+
+#[test]
+fn rejects_foreign_and_invalid_boot_sectors() {
+    let boot_error = |patch: &dyn Fn(&mut Vec<u8>)| {
+        let mut volume = fresh();
+        patch(&mut volume.0);
+        match VolumeModel::open(&volume) {
+            Err(Error::Boot(error)) => error,
+            other => panic!("expected a boot error, got {other:?}"),
+        }
+    };
+    assert_eq!(boot_error(&|image| put(image, 3, *b"-FVE-FS-")), BootError::BitLocker);
+    assert_eq!(boot_error(&|image| put(image, 3, *b"EXFAT   ")), BootError::NotNtfs);
+    assert_eq!(
+        boot_error(&|image| image[0x0D] = 3),
+        BootError::Invalid { field: "sectors per cluster", value: 3 }
+    );
+    // An MFT that starts past the end of the volume.
+    assert_eq!(
+        boot_error(&|image| put(image, 0x30, 4095u64.to_le_bytes())),
+        BootError::Invalid { field: "$MFT cluster", value: 4095 }
+    );
+    assert_eq!(
+        boot_error(&|image| image[0x40] = 0),
+        BootError::Invalid { field: "MFT record size", value: 0 }
+    );
+}
+
+#[test]
+fn reports_backup_boot_sector_divergence() {
+    let mut volume = fresh();
+    let backup = volume.0.len() - 512;
+    volume.0[backup + 0x48] ^= 1;
+    assert!(matches!(open(&volume).diagnostics[..], [Diagnostic::BackupBootMismatch]));
+
+    // A device too short to hold the backup at all.
+    volume.0.truncate(backup);
+    let diagnostics = open(&volume).diagnostics;
+    assert!(
+        matches!(diagnostics[..], [Diagnostic::BackupBootMissing { offset }] if offset == backup as u64),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn reports_torn_record_and_keeps_scanning() {
+    let mut volume = fresh();
+    let model = open(&volume);
+    let upcase = find(&model, "$UpCase").record;
+    // The first sector of the record no longer ends with its update sequence number.
+    volume.0[record_offset(&model, upcase) + 510] ^= 0xFF;
+
+    let damaged = open(&volume);
+    assert!(
+        matches!(
+            damaged.diagnostics[..],
+            [Diagnostic::DamagedRecord {
+                record,
+                error: RecordError::Fixup(FixupError::Mismatch { sector: 0, .. })
+            }] if record == upcase
+        ),
+        "{:?}",
+        damaged.diagnostics
+    );
+    assert!(damaged.file(upcase).is_none());
+    assert_eq!(damaged.files.len(), model.files.len() - 1, "every other record survives");
+    assert!(damaged.file(upcase + 1).is_some());
+}
+
+#[test]
+fn survives_unreadable_mft_sector() {
+    let volume = fresh();
+    let model = open(&volume);
+    // The second sector of record 12, a reserved record outside the $MFTMirr range.
+    let bad = record_offset(&model, 12) as u64 + 512;
+    let volume = BadSectors { volume, bad: bad..bad + 512 };
+
+    let damaged = open(&volume);
+    assert!(
+        matches!(
+            damaged.diagnostics[..],
+            [Diagnostic::UnreadableRecord { record: 12, error: Error::Io { .. } }]
+        ),
+        "{:?}",
+        damaged.diagnostics
+    );
+    assert_eq!(damaged.files.len(), model.files.len() - 1, "only the unreadable record is lost");
+    assert!(damaged.file(11).is_some() && damaged.file(13).is_some());
+}
+
+#[test]
+fn reports_dirty_flag_and_mirror_divergence() {
+    let mut volume = fresh();
+    let model = open(&volume);
+    let clean = model.fingerprint(&volume).unwrap();
+
+    // Find $VOLUME_INFORMATION in record 3 by walking its attributes.
+    let record = record_offset(&model, 3);
+    let field = |at: usize| usize::from(u16::from_le_bytes([volume.0[at], volume.0[at + 1]]));
+    let mut attribute = record + field(record + 20);
+    while volume.0[attribute] != 0x70 {
+        attribute += field(attribute + 4);
+    }
+    let flags = attribute + field(attribute + 20) + 10 - record;
+    volume.0[record + flags] |= 0x01;
+
+    let dirty = open(&volume);
+    let info = dirty.volume_info.unwrap();
+    assert_eq!(info.flags & VolumeInformation::DIRTY, VolumeInformation::DIRTY);
+    // $MFTMirr still holds the old record 3.
+    assert!(
+        matches!(dirty.diagnostics[..], [Diagnostic::MftMirrorMismatch { record: 3 }]),
+        "{:?}",
+        dirty.diagnostics
+    );
+    assert_ne!(dirty.fingerprint(&volume).unwrap(), clean);
+
+    // A writer that updates both copies leaves a consistent, still dirty, volume.
+    let mirror = (model.boot.mft_mirr_lcn as usize) * CLUSTER + 3 * RECORD;
+    volume.0[mirror + flags] |= 0x01;
+    let dirty = open(&volume);
+    assert!(dirty.diagnostics.is_empty(), "{:?}", dirty.diagnostics);
+    assert_eq!(dirty.volume_info.unwrap().flags, VolumeInformation::DIRTY);
+}
+
+#[test]
+fn fingerprint_covers_metadata_but_not_file_data() {
+    let volume = fresh();
+    let model = open(&volume);
+    let clean = model.fingerprint(&volume).unwrap();
+    let after_flipping = |offset: usize| {
+        let mut changed = fresh();
+        changed.0[offset] ^= 0x80;
+        // Fingerprint with the model taken before the change, as a commit re-check would.
+        model.fingerprint(&changed).unwrap()
+    };
+
+    let boot_code = 0x100;
+    let spare_record = record_offset(&model, SPARE) + 100;
+    let bitmap = stream_offset(&model, 6, AttrType::DATA, "");
+    let restart_area = stream_offset(&model, 2, AttrType::DATA, "") + 4096 + 8;
+    for metadata in [boot_code, spare_record, bitmap, restart_area] {
+        assert_ne!(after_flipping(metadata), clean, "change at byte {metadata} went unnoticed");
+    }
+
+    let free = model.bitmap.as_ref().unwrap().free_extents().last().unwrap();
+    assert_eq!(after_flipping(free.start as usize * CLUSTER), clean);
+    // Nor does the journal body count, only its restart area.
+    assert_eq!(after_flipping(restart_area + 8192), clean);
+}
+
+#[test]
+fn classifies_logfile_restart_pages() {
+    const NO_CLIENT: u16 = 0xFFFF;
+    const VOLUME_IS_CLEAN: u16 = 0x0002;
+    let mut volume = fresh();
+    let logfile = stream_offset(&open(&volume), 2, AttrType::DATA, "");
+    let state = |volume: &MemReader| open(volume).logfile;
+
+    // The newer restart page has a client attached and no clean flag: unreplayed transactions.
+    write(&mut volume, logfile, &restart_page(10, NO_CLIENT, 0));
+    write(&mut volume, logfile + 4096, &restart_page(20, 0, 0));
+    assert_eq!(state(&volume), Some(LogFileState::Dirty));
+
+    // Tearing that page makes the older, clean one authoritative again.
+    volume.0[logfile + 4096 + 1022] ^= 0xFF;
+    assert_eq!(state(&volume), Some(LogFileState::Clean));
+
+    volume.0[logfile + 510] ^= 0xFF;
+    assert_eq!(state(&volume), Some(LogFileState::Corrupt));
+
+    // A client that is still attached but flagged the volume clean on its way out.
+    write(&mut volume, logfile, &restart_page(30, 0, VOLUME_IS_CLEAN));
+    write(&mut volume, logfile + 4096, &restart_page(20, 0, 0));
+    assert_eq!(state(&volume), Some(LogFileState::Clean));
+}
+
+#[test]
+fn detects_hibernation() {
+    let model = open(&fresh());
+    let hibernation = |parent: u64, name: &str, header: &[u8]| {
+        let mut volume = fresh();
+        let attributes = [standard_information(), file_name(parent, name), resident(0x80, header)];
+        write(&mut volume, record_offset(&model, SPARE), &file_record(SPARE, 0, &attributes));
+        let model = open(&volume);
+        assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+        model.hibernation
+    };
+    let root = file_ref(ROOT, 5);
+    assert_eq!(hibernation(root, "hiberfil.sys", b"HIBR\0\0\0\0"), Some(Hibernation::Hibernated));
+    assert_eq!(hibernation(root, "Hiberfil.sys", b"hibr\0\0\0\0"), Some(Hibernation::Hibernated));
+    assert_eq!(hibernation(root, "hiberfil.sys", b"WAKE\0\0\0\0"), Some(Hibernation::Resuming));
+    // Windows zeroes the header once it has resumed.
+    assert_eq!(hibernation(root, "hiberfil.sys", &[0; 8]), Some(Hibernation::Inactive));
+    assert_eq!(hibernation(root, "hiberfil.sys", b""), Some(Hibernation::Inactive));
+    // Only the one in the root directory is Windows' own.
+    let extend = file_ref(11, 11);
+    assert_eq!(hibernation(extend, "hiberfil.sys", b"HIBR\0\0\0\0"), Some(Hibernation::Inactive));
+}
+
+/// Builds a file whose `$DATA` is fragmented across a base and an extension record:
+///
+/// | VCN  | LCN  | held by   | notes                                   |
+/// |------|------|-----------|-----------------------------------------|
+/// | 0–1  | 3000 | base      |                                         |
+/// | 2–4  | 2700 | base      | two-byte negative delta                 |
+/// | 5–6  | hole | base      |                                         |
+/// | 7–8  | 3500 | extension | valid data ends 10 bytes into VCN 7     |
+/// | 9    | 3499 | extension | one-byte negative delta, 100 bytes used |
+///
+/// Returns the volume and the contents a correct reader must produce.
+fn fragmented_volume(resident_list: bool) -> (MemReader, Vec<u8>) {
+    let mut volume = fresh();
+    let model = open(&volume);
+    let bitmap = model.bitmap.as_ref().unwrap();
+    let mut expected = Vec::new();
+    for (lcn, clusters, valid) in
+        [(3000, 2, 2 * CLUSTER), (2700, 3, 3 * CLUSTER), (0, 2, 0), (3500, 2, 10), (3499, 1, 0)]
+    {
+        let stored = pattern(lcn, clusters * CLUSTER);
+        if lcn != 0 {
+            assert!((lcn..lcn + clusters as u64).all(|lcn| !bitmap.is_allocated(lcn)));
+            write(&mut volume, lcn as usize * CLUSTER, &stored);
+        }
+        expected.extend(&stored[..valid]);
+        expected.resize(expected.len() + stored.len() - valid, 0);
+    }
+    let sizes = [10 * CLUSTER, 9 * CLUSTER + 100, 7 * CLUSTER + 10].map(|size| size as u64);
+    expected.truncate(sizes[1] as usize);
+
+    let (base, extension) = (file_ref(SPARE, 1), file_ref(SPARE + 1, 1));
+    let list = [
+        attribute_list_entry(0x10, 0, base),
+        attribute_list_entry(0x30, 0, base),
+        attribute_list_entry(0x80, 0, base),
+        attribute_list_entry(0x80, 7, extension),
+    ]
+    .concat();
+    let list = if resident_list {
+        resident(0x20, &list)
+    } else {
+        write(&mut volume, 3600 * CLUSTER, &list);
+        let size = list.len() as u64;
+        non_resident(0x20, false, 0..1, &[0x21, 0x01, 0x10, 0x0E], [CLUSTER as u64, size, size])
+    };
+    let head = [0x21, 0x02, 0xB8, 0x0B, 0x21, 0x03, 0xD4, 0xFE, 0x01, 0x02];
+    let tail = [0x21, 0x02, 0xAC, 0x0D, 0x11, 0x01, 0xFF];
+    let attributes = [
+        standard_information(),
+        list,
+        file_name(file_ref(ROOT, 5), "fragmented"),
+        non_resident(0x80, false, 0..7, &head, sizes),
+    ];
+    write(&mut volume, record_offset(&model, SPARE), &file_record(SPARE, 0, &attributes));
+    let attributes = [non_resident(0x80, false, 7..10, &tail, [0; 3])];
+    write(
+        &mut volume,
+        record_offset(&model, SPARE + 1),
+        &file_record(SPARE + 1, base, &attributes),
+    );
+    (volume, expected)
+}
+
+#[test]
+fn bootstraps_fragmented_mft_through_its_attribute_list() {
+    for resident_list in [true, false] {
+        let mut volume = fresh();
+        let model = open(&volume);
+        let mft = record_offset(&model, 0);
+        assert_eq!(model.boot.mft_lcn, 4);
+
+        // Move the last two of the MFT's seven clusters, home of $Quota, $ObjId and $Reparse,
+        // and describe them in an extension record held in the part that stays put.
+        let tail = volume.0[mft + 5 * CLUSTER..mft + 7 * CLUSTER].to_vec();
+        write(&mut volume, 3000 * CLUSTER, &tail);
+        volume.0[mft + 5 * CLUSTER..mft + 7 * CLUSTER].fill(0);
+
+        let (base, extension) = (file_ref(0, 1), file_ref(SPARE, 1));
+        let list = [
+            attribute_list_entry(0x10, 0, base),
+            attribute_list_entry(0x30, 0, base),
+            attribute_list_entry(0x80, 0, base),
+            attribute_list_entry(0x80, 5, extension),
+            attribute_list_entry(0xB0, 0, base),
+        ]
+        .concat();
+        let list = if resident_list {
+            resident(0x20, &list)
+        } else {
+            write(&mut volume, 3600 * CLUSTER, &list);
+            let size = list.len() as u64;
+            non_resident(0x20, false, 0..1, &[0x21, 0x01, 0x10, 0x0E], [CLUSTER as u64, size, size])
+        };
+        let attributes = [
+            standard_information(),
+            list,
+            file_name(file_ref(ROOT, 5), "$MFT"),
+            non_resident(0x80, false, 0..5, &[0x11, 0x05, 0x04], [28_672, 27_648, 27_648]),
+            resident(0xB0, &[0xFF, 0xFF, 0xFF, 0x07]),
+        ];
+        let record = file_record(0, 0, &attributes);
+        write(&mut volume, mft, &record);
+        write(&mut volume, model.boot.mft_mirr_lcn as usize * CLUSTER, &record);
+        let attributes = [non_resident(0x80, false, 5..7, &[0x21, 0x02, 0xB8, 0x0B], [0; 3])];
+        write(&mut volume, mft + SPARE as usize * RECORD, &file_record(SPARE, base, &attributes));
+
+        let fragmented = open(&volume);
+        assert!(fragmented.diagnostics.is_empty(), "{:?}", fragmented.diagnostics);
+        let data = fragmented.file(0).unwrap().stream(AttrType::DATA, "").unwrap();
+        let Content::NonResident(mapping) = &data.content else { panic!("resident") };
+        let run = |vcn, lcn, clusters| Run { vcn, lcn: Some(lcn), clusters };
+        assert_eq!(mapping.runs, [run(0, 4, 5), run(5, 3000, 2)]);
+        // Records 24 to 26 are only reachable through the second run.
+        let names = |model: &VolumeModel| -> Vec<_> {
+            let links = model.files.iter().flat_map(|file| &file.names);
+            links.map(|link| link.name.clone()).collect()
+        };
+        assert_eq!(names(&fragmented), names(&model));
+        // The fingerprint follows the runlist too: it sees a change in the relocated part.
+        let before = fragmented.fingerprint(&volume).unwrap();
+        volume.0[3001 * CLUSTER] ^= 1;
+        assert_ne!(fragmented.fingerprint(&volume).unwrap(), before);
+    }
+}
+
+#[test]
+fn stitches_fragmented_stream_across_extension_records() {
+    for resident_list in [true, false] {
+        let (volume, expected) = fragmented_volume(resident_list);
+        let model = open(&volume);
+        assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+        let file = find(&model, "fragmented");
+        assert_eq!(file.record, SPARE);
+        assert!(model.file(SPARE + 1).is_none(), "an extension record is not a file");
+
+        let data = file.stream(AttrType::DATA, "").unwrap();
+        let Content::NonResident(mapping) = &data.content else { panic!("resident") };
+        let run = |vcn, lcn, clusters| Run { vcn, lcn, clusters };
+        assert_eq!(
+            mapping.runs,
+            [
+                run(0, Some(3000), 2),
+                run(2, Some(2700), 3),
+                run(5, None, 2),
+                run(7, Some(3500), 2),
+                run(9, Some(3499), 1)
+            ]
+        );
+        assert_eq!((mapping.data_size, mapping.initialized_size), (36_964, 28_682));
+
+        // Holes and everything past the valid data length are zero, whatever the clusters hold.
+        assert_eq!(read_stream(&volume, &model.boot, data).unwrap(), expected);
+        // From inside the second run, across the hole and the valid data length, to the end.
+        let mut window = vec![0xAA; 30_000];
+        let read = read_stream_range(&volume, &model.boot, data, 10_000, &mut window).unwrap();
+        assert_eq!(window[..read], expected[10_000..]);
+    }
+}
+
+#[test]
+fn never_substitutes_zeroes_for_unreadable_data() {
+    let (volume, _) = fragmented_volume(true);
+    // One bad sector in the middle of the second run.
+    let bad = 2701 * CLUSTER as u64;
+    let volume = BadSectors { volume, bad: bad..bad + 512 };
+    // Metadata-only work never touches file data, so the volume still opens cleanly.
+    let model = open(&volume);
+    assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+    let data = find(&model, "fragmented").stream(AttrType::DATA, "").unwrap();
+
+    let failed = read_stream(&volume, &model.boot, data);
+    let run = 2700 * CLUSTER as u64;
+    assert!(matches!(failed, Err(Error::Io { offset, .. }) if offset == run), "{failed:?}");
+    // What lies before the bad sector is still readable.
+    let mut first_run = vec![0; 2 * CLUSTER];
+    read_stream_range(&volume, &model.boot, data, 0, &mut first_run).unwrap();
+    assert_eq!(first_run, pattern(3000, 2 * CLUSTER));
+}
+
+#[test]
+fn reports_broken_extension_links() {
+    let (mut volume, _) = fragmented_volume(true);
+    let model = open(&volume);
+    let in_use = |record| record_offset(&model, record) + 22;
+
+    // Free the extension record: the stream is cut short rather than padded with zeroes.
+    volume.0[in_use(SPARE + 1)] = 0;
+    let broken = open(&volume);
+    assert!(
+        matches!(broken.diagnostics[..], [Diagnostic::MissingExtension { record: SPARE, extension }] if extension == SPARE + 1),
+        "{:?}",
+        broken.diagnostics
+    );
+    let data = find(&broken, "fragmented").stream(AttrType::DATA, "").unwrap();
+    let cut = read_stream(&volume, &broken.boot, data);
+    assert!(matches!(cut, Err(Error::Unmapped { vcn: 7 })), "{cut:?}");
+
+    // Put it back, but mapping VCNs 8 to 10 where the base stops at 6.
+    volume.0[in_use(SPARE + 1)] = 1;
+    let extent = record_offset(&model, SPARE + 1) + 0x38;
+    volume.0[extent + 16] = 8;
+    volume.0[extent + 24] = 10;
+    let gapped = open(&volume).diagnostics;
+    assert!(
+        matches!(gapped[..], [Diagnostic::ExtentGap { record: SPARE, ty: AttrType::DATA, vcn: 8 }]),
+        "{gapped:?}"
+    );
+    volume.0[extent + 16] = 7;
+    volume.0[extent + 24] = 9;
+
+    // Free the base instead: the extension is left pointing at nothing.
+    volume.0[in_use(SPARE)] = 0;
+    let orphaned = open(&volume);
+    assert!(
+        matches!(orphaned.diagnostics[..], [Diagnostic::OrphanExtension { record, base: SPARE }] if record == SPARE + 1),
+        "{:?}",
+        orphaned.diagnostics
+    );
+}
+
+#[test]
+fn reads_compressed_stream() {
+    /// "abab…" as one long overlapping match, then "bab" copied from 3999 bytes back.
+    const COMPRESSED_CHUNK: [u8; 9] = [0x06, 0xB0, 0x0C, b'a', b'b', 0x9B, 0x1F, 0xE0, 0xF9];
+    /// The header of a chunk stored as 4096 literal bytes.
+    const STORED_CHUNK: [u8; 2] = [0xFF, 0x3F];
+    const UNIT: usize = 16 * CLUSTER;
+    let mut plain_chunk = b"ab".repeat(2000);
+    plain_chunk.extend(b"bab");
+    plain_chunk.resize(4096, 0);
+    let (literal, incompressible) = (pattern(7, 4096), pattern(8, UNIT));
+
+    let mut volume = fresh();
+    let model = open(&volume);
+    let mut expected = Vec::new();
+    // Unit 0: a compressed and a stored chunk in two clusters, the other fourteen a hole.
+    write(&mut volume, 3000 * CLUSTER, &[&COMPRESSED_CHUNK[..], &STORED_CHUNK, &literal].concat());
+    expected.extend([&plain_chunk[..], &literal].concat());
+    expected.resize(UNIT, 0);
+    // Unit 1: sixteen clusters of incompressible data, stored as is.
+    write(&mut volume, 3100 * CLUSTER, &incompressible);
+    expected.extend(&incompressible);
+    // Unit 2: nothing but a hole.
+    expected.resize(3 * UNIT, 0);
+    // Unit 3: the file ends 5000 bytes in, partway through its second chunk.
+    write(&mut volume, 3200 * CLUSTER, &[&STORED_CHUNK[..], &literal, &COMPRESSED_CHUNK].concat());
+    expected.extend([&literal[..], &plain_chunk].concat());
+    expected.truncate(3 * UNIT + 5000);
+
+    let pairs = [
+        0x21, 0x02, 0xB8, 0x0B, 0x01, 0x0E, // 2 clusters at 3000, 14 sparse
+        0x11, 0x10, 0x64, // 16 clusters at 3100
+        0x01, 0x10, // 16 sparse
+        0x11, 0x02, 0x64, 0x01, 0x0E, // 2 clusters at 3200, 14 sparse
+    ];
+    let sizes = [4 * UNIT as u64, expected.len() as u64, expected.len() as u64];
+    let attributes = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "compressed"),
+        non_resident(0x80, true, 0..64, &pairs, sizes),
+    ];
+    write(&mut volume, record_offset(&model, SPARE), &file_record(SPARE, 0, &attributes));
+
+    let model = open(&volume);
+    assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+    let data = find(&model, "compressed").stream(AttrType::DATA, "").unwrap();
+    assert!(data.compressed);
+    assert_eq!(read_stream(&volume, &model.boot, data).unwrap(), expected);
+    // From the middle of unit 0, through unit 1, into the hole of unit 2.
+    let mut window = vec![0xAA; 80_000];
+    read_stream_range(&volume, &model.boot, data, 60_000, &mut window).unwrap();
+    assert_eq!(window, expected[60_000..140_000]);
+
+    // A back-reference reaching before the start of its chunk is an error, not garbage.
+    volume.0[3000 * CLUSTER + 6] = 0x2F;
+    let corrupt = read_stream(&volume, &model.boot, data);
+    assert!(matches!(corrupt, Err(Error::Lznt1(Lznt1Error::BadReference))), "{corrupt:?}");
+}
+
+#[test]
+fn decodes_reparse_point_and_wsl_metadata() {
+    let mut volume = fresh();
+    let model = open(&volume);
+    // A WSL symlink: tag, data length, reserved, then a version word and the target.
+    let reparse = [&[0x1D, 0, 0, 0xA0, 10, 0, 0, 0, 2, 0, 0, 0][..], b"../lib"].concat();
+    // $EA entries: offset to next, flags, name length, value length, name, NUL, value.
+    let ea = |name: &[u8], value: u32, last: bool| {
+        let mut entry = vec![if last { 0 } else { 20 }, 0, 0, 0, 0, name.len() as u8, 4, 0];
+        entry.extend([name, &[0], &value.to_le_bytes()].concat());
+        entry.resize(20, 0);
+        entry
+    };
+    let ea = [ea(b"$LXUID", 1000, false), ea(b"$LXMOD", 0o120777, true)].concat();
+    // Kept non-resident, as a large $EA is.
+    write(&mut volume, 3000 * CLUSTER, &ea);
+    let size = ea.len() as u64;
+    let attributes = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "link"),
+        resident(0xC0, &reparse),
+        non_resident(0xE0, false, 0..1, &[0x21, 0x01, 0xB8, 0x0B], [CLUSTER as u64, size, size]),
+    ];
+    write(&mut volume, record_offset(&model, SPARE), &file_record(SPARE, 0, &attributes));
+
+    let model = open(&volume);
+    assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+    let link = find(&model, "link");
+    let reparse = link.reparse.as_ref().unwrap();
+    assert_eq!(reparse.tag, 0xA000_001D);
+    assert_eq!(reparse.kind, ReparseKind::WslSymlink { target: (*b"../lib").into() });
+    assert_eq!(link.wsl, WslMetadata { uid: Some(1000), gid: None, mode: Some(0o120777) });
+
+    // A reparse buffer shorter than it claims is reported, not half-decoded.
+    let reparse_attribute = 0x38 + attributes[0].len() + attributes[1].len();
+    volume.0[record_offset(&model, SPARE) + reparse_attribute + 0x18 + 4] = 200;
+    let model = open(&volume);
+    assert!(
+        matches!(
+            model.diagnostics[..],
+            [Diagnostic::MalformedAttribute { record: SPARE, ty: AttrType::REPARSE_POINT }]
+        ),
+        "{:?}",
+        model.diagnostics
+    );
+    assert_eq!(find(&model, "link").reparse, None);
+}
