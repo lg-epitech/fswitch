@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/ntfs-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lg-epitech/fs-tools"
+publish = false
+
+[workspace.dependencies]
+# `pure` keeps the build free of C and assembly, as the single static binary requires.
+blake3 = { version = "1", features = ["pure"] }
+rayon = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
