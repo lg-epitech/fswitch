@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/ext4-plan",
-    "crates/ext4-synth",
-    "crates/fs-migrate",
-    "crates/fst",
-    "crates/ntfs-core",
-    "crates/ntfs-ops",
+    "crates/fswitch",
+    "crates/fswitch-ext4-plan",
+    "crates/fswitch-ext4-synth",
+    "crates/fswitch-migrate",
+    "crates/fswitch-ntfs-core",
+    "crates/fswitch-ntfs-ops",
     "testkit",
 ]
 
@@ -17,13 +17,13 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/lg-epitech/fs-tools"
 readme = "README.md"
-publish = false
+publish = true
 
 [workspace.dependencies]
 # `pure` keeps the build free of C and assembly, as the single static binary requires.
 blake3 = { version = "1", features = ["pure"] }
 clap = { version = "4", features = ["derive"] }
-# For `fs-migrate` alone, which is where the system calls are that std has no wrapper for.
+# For `fswitch-migrate` alone, which is where the system calls are that std has no wrapper for.
 libc = "0.2"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
@@ -33,7 +33,7 @@ thiserror = "2"
 
 # Checksums over every block group of a volume of many TiB, as the tests have one, take
 # the better part of a minute unoptimized.
-[profile.dev.package.ext4-synth]
+[profile.dev.package.fswitch-ext4-synth]
 opt-level = 2
 
 [workspace.lints.rust]

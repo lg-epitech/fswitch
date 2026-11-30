@@ -1,0 +1,31 @@
+[package]
+name = "fswitch"
+description = "Native NTFS tooling for Linux: inspect, audit, search and salvage without mounting, and convert to ext4 in place"
+keywords = ["ntfs", "ext4", "filesystem", "recovery", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fswitch"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+fswitch-ext4-plan = { path = "../fswitch-ext4-plan", version = "0.1.0" }
+fswitch-migrate = { path = "../fswitch-migrate", version = "0.1.0" }
+fswitch-ntfs-core = { path = "../fswitch-ntfs-core", version = "0.1.0" }
+fswitch-ntfs-ops = { path = "../fswitch-ntfs-ops", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+testkit = { path = "../../testkit" }
+
+[lints]
+workspace = true

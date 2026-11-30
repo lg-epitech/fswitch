@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::{fs, io};
 
-use ntfs_core::{AttrType, BlockReader, Content, File, MemReader, VolumeModel};
+use fswitch_ntfs_core::{AttrType, BlockReader, Content, File, MemReader, VolumeModel};
 
 pub const IMAGE_SIZE: u64 = 16 << 20;
 pub const CLUSTER: usize = 4096;
@@ -18,7 +18,7 @@ pub const ROOT: u64 = 5;
 /// Records 16 to 23 are reserved but unused on a fresh volume, leaving room for hand-built
 /// ones.
 pub const SPARE: u64 = 16;
-pub const LABEL: &str = "fst test";
+pub const LABEL: &str = "fswitch test";
 
 /// Runs one of the ntfs-3g tools and returns its standard output.
 pub fn tool(name: &str, args: &[&str]) -> Vec<u8> {

@@ -183,41 +183,55 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "ext4-plan"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "ntfs-core",
- "ntfs-ops",
- "serde",
-]
-
-[[package]]
-name = "ext4-synth"
-version = "0.1.0"
-dependencies = [
- "ext4-plan",
- "ntfs-core",
- "ntfs-ops",
- "testkit",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
-name = "fs-migrate"
+name = "fswitch"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "fswitch-ext4-plan",
+ "fswitch-migrate",
+ "fswitch-ntfs-core",
+ "fswitch-ntfs-ops",
+ "serde",
+ "serde_json",
+ "testkit",
+]
+
+[[package]]
+name = "fswitch-ext4-plan"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "ext4-plan",
- "ext4-synth",
+ "fswitch-ntfs-core",
+ "fswitch-ntfs-ops",
+ "serde",
+]
+
+[[package]]
+name = "fswitch-ext4-synth"
+version = "0.1.0"
+dependencies = [
+ "fswitch-ext4-plan",
+ "fswitch-ntfs-core",
+ "fswitch-ntfs-ops",
+ "testkit",
+]
+
+[[package]]
+name = "fswitch-migrate"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "fswitch-ext4-plan",
+ "fswitch-ext4-synth",
+ "fswitch-ntfs-core",
+ "fswitch-ntfs-ops",
  "libc",
- "ntfs-core",
- "ntfs-ops",
  "rayon",
  "serde",
  "testkit",
@@ -225,16 +239,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs-tools"
+name = "fswitch-ntfs-core"
 version = "0.1.0"
 dependencies = [
- "clap",
- "ext4-plan",
- "fs-migrate",
- "ntfs-core",
- "ntfs-ops",
+ "blake3",
+ "rayon",
+ "thiserror",
+]
+
+[[package]]
+name = "fswitch-ntfs-ops"
+version = "0.1.0"
+dependencies = [
+ "fswitch-ntfs-core",
  "serde",
- "serde_json",
  "testkit",
 ]
 
@@ -267,24 +285,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "ntfs-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "rayon",
- "thiserror",
-]
-
-[[package]]
-name = "ntfs-ops"
-version = "0.1.0"
-dependencies = [
- "ntfs-core",
- "serde",
- "testkit",
-]
 
 [[package]]
 name = "once_cell_polyfill"
@@ -406,7 +406,7 @@ dependencies = [
 name = "testkit"
 version = "0.1.0"
 dependencies = [
- "ntfs-core",
+ "fswitch-ntfs-core",
 ]
 
 [[package]]

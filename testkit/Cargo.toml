@@ -1,6 +1,6 @@
 [package]
 name = "testkit"
-description = "Test fixtures for fs-tools: mkntfs images and hand-built NTFS structures"
+description = "Test fixtures for fswitch: mkntfs images and hand-built NTFS structures"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-ntfs-core = { path = "../crates/ntfs-core" }
+fswitch-ntfs-core = { path = "../crates/fswitch-ntfs-core" }
 
 [lints]
 workspace = true
