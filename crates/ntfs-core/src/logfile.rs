@@ -55,22 +55,32 @@ pub(crate) fn state(
     boot: &BootSector,
     logfile: &Stream,
 ) -> Result<(LogFileState, u64), Error> {
-    // The second restart page lies one system page after the first, so both are within reach
-    // of this whatever that size is.
-    let mut head = zeroed(logfile.size().min(2 * u64::from(MAX_PAGE)))?;
-    read_stream_range(reader, boot, logfile, 0, &mut head)?;
-    // Only a journal erased that far is empty. Erased bytes where pages of the default size
-    // would lie may be the lost first page of a larger size, whose second page survives.
-    let len = head.len() as u64;
-    if len >= DEFAULT_RESTART_LEN && head.iter().all(|&byte| byte == 0xFF) {
-        return Ok((LogFileState::Empty, len));
-    }
-    // The first page states the size; if it is lost, so is the journal's state.
-    let stated = le::u32(&head, 16).filter(|_| head.starts_with(b"RSTR"));
-    let page = stated
-        .filter(|&size| is_page_size(size))
-        .unwrap_or(DEFAULT_PAGE) as usize;
-    let len = 2 * page as u64;
+    let read = |len: u64| {
+        let mut head = zeroed(logfile.size().min(len))?;
+        read_stream_range(reader, boot, logfile, 0, &mut head)?;
+        Ok::<_, Error>(head)
+    };
+    // The first page states the size of both, and nothing behind the two of them is read: an
+    // unreadable sector further into the journal has no say in its state.
+    let header = read(PAGE_HEADER as u64)?;
+    let stated =
+        le::u32(&header, 16).filter(|&size| header.starts_with(b"RSTR") && is_page_size(size));
+    let Some(page) = stated else {
+        // The first page is lost, and with it the journal's state, unless there never was one.
+        // Only a journal erased as far as a second page could lie at any size is empty: erased
+        // bytes where pages of the default size would lie may be the lost first page of a
+        // larger size, whose second page survives.
+        let head = read(2 * u64::from(MAX_PAGE))?;
+        let len = head.len() as u64;
+        let empty = len >= DEFAULT_RESTART_LEN && head.iter().all(|&byte| byte == 0xFF);
+        return Ok(if empty {
+            (LogFileState::Empty, len)
+        } else {
+            (LogFileState::Corrupt, DEFAULT_RESTART_LEN)
+        });
+    };
+    let (page, len) = (page as usize, 2 * u64::from(page));
+    let mut head = read(len)?;
     let Some((first, second)) = head
         .get_mut(..2 * page)
         .map(|pages| pages.split_at_mut(page))

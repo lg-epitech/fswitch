@@ -50,6 +50,8 @@ pub enum Diagnostic {
     BackupBootMissing { offset: u64 },
     #[error("backup boot sector cannot be compared: {0}")]
     BackupBootUnreadable(Error),
+    #[error("$MFT record 0 is unusable ({error}); its $MFTMirr copy locates $MFT instead")]
+    MftFromMirror { error: Error },
     #[error("$MFTMirr copy of record {record} differs from $MFT")]
     MftMirrorMismatch { record: u64 },
     #[error("$MFTMirr copy of record {record} cannot be compared: {error}")]
@@ -110,6 +112,8 @@ impl Diagnostic {
     /// Whether the damage could keep a file, or one of its names, out of the model.
     pub(crate) fn hides_files(&self) -> bool {
         let naming = |ty: &AttrType| matches!(*ty, AttrType::FILE_NAME | AttrType::ATTRIBUTE_LIST);
+        // Without all of `$MFT`'s bitmap, a record that only it still vouches for goes unnoticed.
+        let mft_bitmap = |record: &u64, ty: &AttrType| (*record, *ty) == (0, AttrType::BITMAP);
         match self {
             Self::UnreadableRecord { .. }
             | Self::DamagedRecord { .. }
@@ -117,10 +121,12 @@ impl Diagnostic {
             | Self::TruncatedMft { .. }
             // What it holds, a `$FILE_NAME` perhaps, reached no file.
             | Self::OrphanExtension { .. } => true,
-            Self::MalformedAttribute { ty, .. } | Self::UnmatchedListEntry { ty, .. } => naming(ty),
+            Self::MissingStream { record, ty } => mft_bitmap(record, ty),
+            Self::MalformedAttribute { record, ty } => naming(ty) || mft_bitmap(record, ty),
+            Self::UnmatchedListEntry { ty, .. } => naming(ty),
             // A stretch of `$MFT` itself, or an attribute list that could not be followed.
             Self::UnreadableStream { record, ty, .. } => {
-                naming(ty) || (*record, *ty) == (0, AttrType::DATA)
+                naming(ty) || (*record, *ty) == (0, AttrType::DATA) || mft_bitmap(record, ty)
             }
             _ => false,
         }

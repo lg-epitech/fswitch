@@ -1,0 +1,158 @@
+//! `fst`: native NTFS tooling for Linux. Inspects, audits, searches and salvages volumes
+//! without mounting them, and never writes to one.
+#![forbid(unsafe_code)]
+
+mod ntfs;
+mod source;
+
+use std::error::Error;
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ntfs_core::FileReader;
+use ntfs_ops::InspectTarget;
+
+use crate::source::SourceFs;
+
+/// What `fst` exits with when it has nothing to complain about.
+const OK: u8 = 0;
+/// Warnings, or a salvage that left something out.
+const WARNINGS: u8 = 1;
+const CORRUPTION: u8 = 2;
+/// The command line or the device is not something `fst` can work with.
+const REFUSED: u8 = 3;
+
+#[derive(Parser)]
+#[command(name = "fst", version, about, propagate_version = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Source {
+    /// Block device or image file; it is only ever read
+    device: PathBuf,
+    /// Filesystem on the device, instead of detecting it
+    #[arg(long, value_enum, value_name = "FS")]
+    from: Option<SourceFs>,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show a volume's geometry, state and space usage
+    Info(Source),
+    /// Check a volume's structures against one another
+    Audit(Source),
+    /// List files by name, extension, size or type
+    Find {
+        #[command(flatten)]
+        source: Source,
+        /// Keep names that match; `*` is any run of characters, `?` any one
+        #[arg(long, value_name = "GLOB")]
+        name: Option<String>,
+        /// Tell upper case from lower when matching names and extensions
+        #[arg(long)]
+        case_sensitive: bool,
+        /// Keep names that end in this extension
+        #[arg(long)]
+        ext: Option<String>,
+        #[arg(long, value_name = "BYTES")]
+        min_size: Option<u64>,
+        #[arg(long, value_name = "BYTES")]
+        max_size: Option<u64>,
+        #[arg(long = "type", value_enum)]
+        kind: Option<EntryType>,
+    },
+    /// Add up the space that each directory takes
+    Du {
+        #[command(flatten)]
+        source: Source,
+        /// List directories down to this many levels below the root
+        #[arg(long, value_name = "N")]
+        max_depth: Option<usize>,
+    },
+    /// Dump the MFT record of one file
+    Inspect {
+        #[command(flatten)]
+        source: Source,
+        /// Path of the file, or `#` and its record number
+        target: InspectTarget,
+    },
+    /// Copy every file that can still be read into a directory
+    Salvage {
+        #[command(flatten)]
+        source: Source,
+        /// Directory to extract into; it must be empty or not exist yet
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Carry on past unreadable clusters, reporting the ranges they cost
+        #[arg(long)]
+        skip_bad_sectors: bool,
+        /// Also extract the filesystem's own metadata files
+        #[arg(long)]
+        include_system: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EntryType {
+    File,
+    Dir,
+}
+
+impl Command {
+    fn source(&self) -> &Source {
+        match self {
+            Self::Info(source) | Self::Audit(source) => source,
+            Self::Find { source, .. }
+            | Self::Du { source, .. }
+            | Self::Inspect { source, .. }
+            | Self::Salvage { source, .. } => source,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // Printing fails only if there is no one left to read it.
+            let _ = error.print();
+            // Help and version are answers, not mistakes.
+            return ExitCode::from(if error.use_stderr() { REFUSED } else { OK });
+        }
+    };
+    match run(&cli.command) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            let closed = |error: &io::Error| error.kind() == io::ErrorKind::BrokenPipe;
+            // A reader that hung up, `head` say, has all it asked for.
+            if error.downcast_ref().is_some_and(closed) {
+                return ExitCode::from(OK);
+            }
+            eprintln!("fst: {}: {error}", cli.command.source().device.display());
+            ExitCode::from(REFUSED)
+        }
+    }
+}
+
+fn run(command: &Command) -> Result<u8, Box<dyn Error>> {
+    let source = command.source();
+    let reader = FileReader::open(&source.device)?;
+    let fs = match source.from {
+        Some(fs) => fs,
+        None => SourceFs::detect(&reader)?,
+    };
+    let mut out = BufWriter::new(io::stdout().lock());
+    let code = match fs {
+        SourceFs::Ntfs => ntfs::run(&reader, command, &mut out)?,
+    };
+    out.flush()?;
+    Ok(code)
+}
