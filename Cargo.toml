@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/fst", "crates/ntfs-core", "crates/ntfs-ops", "testkit"]
+members = [
+    "crates/ext4-plan",
+    "crates/ext4-synth",
+    "crates/fst",
+    "crates/ntfs-core",
+    "crates/ntfs-ops",
+    "testkit",
+]
 
 [workspace.package]
 version = "0.1.0"

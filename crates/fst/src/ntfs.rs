@@ -4,6 +4,7 @@ use std::cell::LazyCell;
 use std::error::Error;
 use std::io::{self, Write};
 
+use ext4_plan::{PlanBudget, PlanOptions, Refusal};
 use ntfs_core::{BlockReader, BootError, Error as NtfsError, VolumeModel};
 use ntfs_ops::{
     AuditReport, DuEntry, FindFilter, Inspection, Kind, PathIndex, SalvageOptions, SalvageReport,
@@ -11,7 +12,8 @@ use ntfs_ops::{
 };
 use serde::Serialize;
 
-use crate::{CORRUPTION, Command, EntryType, OK, WARNINGS};
+use crate::target::TargetFs;
+use crate::{CORRUPTION, Command, EntryType, Migrate, OK, Plan, REFUSED, WARNINGS};
 
 pub(crate) fn run(
     reader: &dyn BlockReader,
@@ -21,14 +23,15 @@ pub(crate) fn run(
     let source = command.source();
     let model = match VolumeModel::open(reader) {
         Ok(model) => model,
-        // To an audit, a volume too damaged to open is a finding and not a refusal.
+        // To an audit, a volume too damaged to open is a finding and not a refusal, and it is
+        // the same finding to whoever asks whether the volume can be converted.
         Err(
             error @ (NtfsError::Boot(BootError::Invalid { .. } | BootError::BeyondDevice { .. })
             | NtfsError::MftBootstrap(_)
             | NtfsError::OutOfVolume { .. }
             | NtfsError::Unmapped { .. }
             | NtfsError::TooLarge(_)),
-        ) if matches!(command, Command::Audit(_)) => {
+        ) if matches!(command, Command::Audit(_) | Command::Migrate { .. }) => {
             eprintln!("fst: {}: {error}", source.device.display());
             return Ok(CORRUPTION);
         }
@@ -37,10 +40,14 @@ pub(crate) fn run(
     // Built for the commands that go by path, which `info` does not.
     let index = LazyCell::new(|| PathIndex::build(&model));
     let json = source.json;
-    // Only `info` and `audit` say that something is wrong; the other answers are just not
-    // to be taken for complete.
+    // `info`, `audit` and a plan say that something is wrong themselves; the other answers
+    // are just not to be taken for complete.
     let damage = model.diagnostics.len();
-    if damage != 0 && !matches!(command, Command::Info(_) | Command::Audit(_)) {
+    let reports = matches!(
+        command,
+        Command::Info(_) | Command::Audit(_) | Command::Migrate { .. }
+    );
+    if damage != 0 && !reports {
         eprintln!("fst: the volume is damaged in {damage} places; `fst audit` lists them");
     }
     Ok(match command {
@@ -143,7 +150,80 @@ pub(crate) fn run(
                 WARNINGS
             }
         }
+        Command::Migrate {
+            step: Migrate::Plan(plan),
+        } => {
+            let audit = ntfs_ops::audit(reader, &model, &index);
+            let report = match plan.to {
+                TargetFs::Ext4 => plan_ext4(&model, &audit, &index, plan),
+            };
+            if json {
+                print_json(out, &report)?;
+            } else {
+                print_plan(out, &report)?;
+            }
+            match &report.refusals[..] {
+                [] => OK,
+                refusals
+                    if refusals
+                        .iter()
+                        .any(|refused| refused.refusal.is_corruption()) =>
+                {
+                    CORRUPTION
+                }
+                _ => REFUSED,
+            }
+        }
     })
+}
+
+/// What `fst migrate plan` prints: what the conversion costs, or why there will be none.
+#[derive(Serialize)]
+struct PlanReport {
+    eligible: bool,
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget: Option<PlanBudget>,
+    refusals: Vec<Refused>,
+}
+
+#[derive(Serialize)]
+struct Refused {
+    message: String,
+    #[serde(flatten)]
+    refusal: Refusal,
+}
+
+fn plan_ext4(
+    model: &VolumeModel,
+    audit: &AuditReport,
+    index: &PathIndex,
+    plan: &Plan,
+) -> PlanReport {
+    let options = PlanOptions {
+        uid: plan.uid,
+        gid: plan.gid,
+        umask: plan.umask,
+        drop_zone_identifier: plan.drop_zone_identifier,
+        drop_ads: plan.drop_ads,
+        include_system: plan.include_system,
+        map_bad_blocks: plan.map_bad_blocks,
+        ..PlanOptions::default()
+    };
+    let (budget, refusals) = match ext4_plan::plan(model, audit, index, &options) {
+        Ok(planned) => (Some(planned.budget), Vec::new()),
+        Err(refusals) => (None, refusals),
+    };
+    let refused = |refusal: Refusal| Refused {
+        message: refusal.to_string(),
+        refusal,
+    };
+    PlanReport {
+        eligible: budget.is_some(),
+        target: plan.to.to_string(),
+        budget,
+        refusals: refusals.into_iter().map(refused).collect(),
+    }
 }
 
 fn print_json(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
@@ -256,6 +336,67 @@ fn print_audit(out: &mut impl Write, report: &AuditReport) -> io::Result<()> {
         "clusters: {} cross-linked, {} claimed but free in $Bitmap, {} allocated to nothing",
         summary.cross_linked_clusters, summary.unmarked_clusters, summary.leaked_clusters
     )
+}
+
+fn print_plan(out: &mut impl Write, report: &PlanReport) -> io::Result<()> {
+    let target = &report.target;
+    for refused in &report.refusals {
+        writeln!(out, "{:<11}{}", "refused", refused.message)?;
+    }
+    let Some(budget) = &report.budget else {
+        let refusals = count(report.refusals.len() as u64, "refusal");
+        return writeln!(out, "not eligible for conversion to {target}: {refusals}");
+    };
+    for warning in &budget.warnings {
+        writeln!(out, "{:<11}{warning}", "warning")?;
+    }
+    let backup = budget.backup_group;
+    let rows = [
+        (
+            "Volume",
+            format!(
+                "{} in {} of 4096 bytes, {}",
+                size(budget.total_blocks * 4096),
+                count(budget.total_blocks, "block"),
+                count(budget.block_groups, "block group")
+            ),
+        ),
+        (
+            "Inodes",
+            format!("{} of {} in use", budget.inodes_used, budget.inodes_total),
+        ),
+        (
+            "Backup superblock",
+            backup.map_or("none".into(), |group| format!("in group {group}")),
+        ),
+        (
+            "Staged",
+            format!("{} written to free space", size(budget.bytes_staged)),
+        ),
+        (
+            "Relocated",
+            format!("{} of file contents copied", size(budget.bytes_relocated)),
+        ),
+        (
+            "Overwritten",
+            format!(
+                "{} of NTFS's own at the commit",
+                size(budget.bytes_source_overwritten)
+            ),
+        ),
+        (
+            "Pinned",
+            format!(
+                "{} left to NTFS until finalized",
+                size(budget.bytes_anchor_pinned)
+            ),
+        ),
+        ("Free afterwards", size(budget.bytes_free_after_staging)),
+    ];
+    for (label, value) in rows {
+        writeln!(out, "{label:<19}{value}")?;
+    }
+    writeln!(out, "eligible for conversion to {target}")
 }
 
 fn print_du(out: &mut impl Write, entries: &[DuEntry]) -> io::Result<()> {

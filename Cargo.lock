@@ -183,6 +183,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "ext4-plan"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ntfs-core",
+ "ntfs-ops",
+ "serde",
+]
+
+[[package]]
+name = "ext4-synth"
+version = "0.1.0"
+dependencies = [
+ "ext4-plan",
+ "ntfs-core",
+ "ntfs-ops",
+ "testkit",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -193,6 +213,7 @@ name = "fs-tools"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "ext4-plan",
  "ntfs-core",
  "ntfs-ops",
  "serde",

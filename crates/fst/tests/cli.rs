@@ -7,9 +7,10 @@ use std::process::{Command, Output, Stdio};
 use ntfs_core::AttrType;
 use serde_json::Value;
 use testkit::{
-    CLUSTER, LABEL, ROOT, cloud, directory_record, file_name, file_record, file_ref, first_run,
-    install, named, non_resident, open, pattern, populated, record_offset, small_file,
-    standard_information, stream_offset, write,
+    CLUSTER, LABEL, RECORD, ROOT, attribute_offset, cloud, directory_record, file_name,
+    file_record, file_ref, first_run, fresh, install, mark, mark_bad, mkntfs, named, non_resident,
+    ntfscp, open, pattern, populated, record_offset, small_file, standard_information,
+    stream_offset, write,
 };
 
 const OK: i32 = 0;
@@ -312,4 +313,174 @@ fn refuses_what_it_cannot_work_with() {
     let (code, stdout, _) = fst(&["salvage", "--help"]);
     assert_eq!(code, OK);
     assert!(stdout.contains("--skip-bad-sectors"), "{stdout}");
+}
+
+/// Runs `fst migrate plan --json` and returns its exit code with what each refusal is about.
+fn plan(image: &Path, flags: &[&str]) -> (i32, Vec<String>) {
+    let args = ["migrate", "plan", image.to_str().unwrap(), "--json"];
+    let (code, stdout, _) = fst(&[&args, flags].concat());
+    let report = json(&stdout);
+    assert_eq!(report["eligible"], code == OK, "{stdout}");
+    let refusals = report["refusals"].as_array().unwrap().iter();
+    // What it is about a file says more than that it is about files.
+    let about = refusals.map(|refusal| refusal.get("blocker").unwrap_or(&refusal["kind"]));
+    let about = about.map(|about| about.as_str().unwrap().into());
+    (code, about.collect())
+}
+
+#[test]
+fn plans_a_conversion_and_says_what_it_costs() {
+    let path = scratch("cli-plan.img");
+    let fixture = populated(&path);
+    let image = path.to_str().unwrap();
+
+    // The stream `tag` of big.bin is not one that browsers leave behind.
+    let refused = (REFUSED, vec!["alternate_stream".to_string()]);
+    assert_eq!(plan(&path, &[]), refused);
+    assert_eq!(plan(&path, &["--drop-zone-identifier"]), refused);
+    let (code, stdout, _) = fst(&["migrate", "plan", image]);
+    assert_eq!(code, REFUSED);
+    let lines = "refused    files with alternate data streams; --drop-ads leaves the streams \
+                 out: 1: /big.bin\nnot eligible for conversion to ext4: 1 refusal\n";
+    assert_eq!(stdout, lines);
+
+    let (code, stdout, _) = fst(&["migrate", "plan", image, "--drop-ads", "--json"]);
+    let report = json(&stdout);
+    assert_eq!((code, &report["eligible"]), (OK, &json("true")));
+    assert_eq!(report["target"], "ext4");
+    let budget = &report["budget"];
+    assert_eq!(
+        (&budget["total_blocks"], &budget["block_groups"]),
+        (&json("4095"), &json("1"))
+    );
+    // The three files that NTFS keeps in their records take a block each.
+    assert_eq!(budget["bytes_relocated"], 3 * 4096);
+    assert_eq!(
+        budget["warnings"][0],
+        "alternate data streams that are left out: 1"
+    );
+    let owned = [
+        "--to", "ext4", "--uid", "1000", "--gid", "1000", "--umask", "077",
+    ];
+    let args = [&["migrate", "plan", image, "--drop-ads"], &owned[..]].concat();
+    let (code, stdout, _) = fst(&args);
+    assert_eq!(code, OK);
+    assert!(
+        stdout.starts_with("warning    alternate data streams"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("\neligible for conversion to ext4\n"),
+        "{stdout}"
+    );
+    // A plan is all that there is: the volume is as it was.
+    assert!(fs::read(&path).unwrap() == fixture.volume.0);
+
+    let (code, _, stderr) = fst(&["migrate", "plan", image, "--to", "btrfs"]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("invalid value 'btrfs'"), "{stderr}");
+    let (code, _, stderr) = fst(&["migrate", "plan", image, "--umask", "888"]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("permission bits in octal"), "{stderr}");
+}
+
+#[test]
+fn refuses_to_plan_for_what_a_conversion_cannot_carry_over() {
+    let scenario = |name: &str| scratch(&format!("cli-plan-{name}.img"));
+    let refused = |about: &[&str]| (REFUSED, about.iter().map(|&about| about.into()).collect());
+    let eligible = (OK, Vec::new());
+
+    // Flagged dirty, in $MFT and in $MFTMirr alike.
+    let image = scenario("dirty");
+    let mut volume = fresh(&image);
+    let model = open(&volume);
+    let mirror = model.boot.mft_mirr_lcn as usize * CLUSTER + 3 * RECORD;
+    for record in [record_offset(&model, 3), mirror] {
+        let attribute = attribute_offset(&volume, record, 0x70);
+        let flags = attribute + usize::from(volume.0[attribute + 20]) + 10;
+        volume.0[flags] |= 0x01;
+    }
+    fs::write(&image, &volume.0).unwrap();
+    assert_eq!(plan(&image, &[]), refused(&["dirty"]));
+
+    // Everything in the way is listed at once: Windows is hibernated, and one name takes
+    // 258 bytes in UTF-8.
+    let image = scenario("hibernated");
+    mkntfs(&image, CLUSTER, false);
+    ntfscp(&image, &"\u{20AC}".repeat(86), None, b"");
+    // Not even ntfs-3g touches the volume after this.
+    ntfscp(&image, "hiberfil.sys", None, b"HIBR and a memory image");
+    assert_eq!(plan(&image, &[]), refused(&["hibernated", "name"]));
+
+    let image = scenario("compressed");
+    mkntfs(&image, CLUSTER, true);
+    ntfscp(&image, "packed.txt", None, &b"squeezed ".repeat(20_000));
+    // A name that the conversion needs in the root directory is taken.
+    ntfscp(&image, "lost+found", None, b"");
+    let both = refused(&["compressed", "reserved_name"]);
+    assert_eq!(plan(&image, &[]), both);
+
+    let image = scenario("clusters");
+    mkntfs(&image, 1024, false);
+    assert_eq!(plan(&image, &[]), refused(&["cluster_size"]));
+
+    let image = scenario("zone");
+    mkntfs(&image, CLUSTER, false);
+    ntfscp(&image, "setup.exe", None, b"MZ");
+    let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    ntfscp(&image, "setup.exe", Some("Zone.Identifier"), zone);
+    assert_eq!(plan(&image, &[]), refused(&["zone_identifier"]));
+    assert_eq!(plan(&image, &["--drop-zone-identifier"]), eligible);
+
+    // Clusters that $Bitmap has allocated to nothing are not free to use either: a hundred
+    // that are do not hold a filesystem and the reserve that it must leave.
+    let image = scenario("full");
+    let mut volume = fresh(&image);
+    let model = open(&volume);
+    let free = model.bitmap.as_ref().unwrap().free_extents().flatten();
+    for lcn in free.skip(100).collect::<Vec<_>>() {
+        mark(&mut volume, &model, lcn..lcn + 1, true);
+    }
+    fs::write(&image, &volume.0).unwrap();
+    assert_eq!(plan(&image, &[]), refused(&["insufficient_space"]));
+
+    let image = scenario("bad");
+    let mut volume = fresh(&image);
+    let model = open(&volume);
+    let free = model.bitmap.as_ref().unwrap().free_extents().last();
+    let bad = free.unwrap().start;
+    mark_bad(&mut volume, &model, bad);
+    mark(&mut volume, &model, bad..bad + 1, true);
+    fs::write(&image, &volume.0).unwrap();
+    assert_eq!(plan(&image, &[]), refused(&["bad_clusters"]));
+    assert_eq!(plan(&image, &["--map-bad-blocks"]), eligible);
+
+    // Two files in the same clusters are damage, which is another matter than a refusal.
+    let image = scenario("crossed");
+    let mut fixture = populated(&image);
+    let model = open(&fixture.volume);
+    let big = named(&model, "big.bin").record;
+    let stolen = first_run(&model, big, AttrType::DATA, "").start;
+    let size = 4 * CLUSTER as u64;
+    let attributes = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "thief.bin"),
+        non_resident(0x80, &[(Some(stolen), 4)], size, size),
+    ];
+    let thief = file_record(19, 0, &attributes);
+    install(&mut fixture.volume, &model, &thief);
+    fs::write(&image, &fixture.volume.0).unwrap();
+    assert_eq!(
+        plan(&image, &["--drop-ads"]),
+        (CORRUPTION, vec!["corrupt".into()])
+    );
+    // So is a volume whose $MFT is lost in both copies, which there is nothing to plan for.
+    let mirror = model.boot.mft_mirr_lcn as usize * CLUSTER;
+    for record in [record_offset(&model, 0), mirror] {
+        fixture.volume.0[record + 510] ^= 0xFF;
+    }
+    fs::write(&image, &fixture.volume.0).unwrap();
+    let (code, stdout, stderr) = fst(&["migrate", "plan", image.to_str().unwrap()]);
+    assert_eq!((code, stdout.as_str()), (CORRUPTION, ""));
+    assert!(stderr.contains("cannot bootstrap $MFT"), "{stderr}");
 }
