@@ -362,6 +362,12 @@ pub fn mark_bad(volume: &mut MemReader, model: &VolumeModel, lcn: u64) {
     install(volume, model, &record);
 }
 
+/// The `$REPARSE_POINT` of a Cloud Files placeholder, as OneDrive leaves one on every file
+/// that it syncs, hydrated or not.
+pub fn cloud() -> Vec<u8> {
+    resident(0xC0, "", &[0x1A, 0x00, 0x00, 0x90, 0, 0, 0, 0])
+}
+
 /// A fresh volume with records 16 to 23 free for hand-built files, stored at `image` too.
 pub fn fresh(image: &Path) -> MemReader {
     mkntfs(image, CLUSTER, false);
@@ -392,7 +398,7 @@ pub struct Populated {
 /// /big.bin            300,000 bytes in clusters, and 90 more in the stream `tag`
 /// /small.txt          120 bytes in its record
 /// /empty
-/// /docs/link.bin      a second name of /big.bin
+/// /docs/link.bin      a second name of /big.bin, stream and all
 /// /docs/note.txt      record 16
 /// /docs/sub/deep.txt  records 17 and 18
 /// ```
@@ -456,10 +462,11 @@ pub fn populated(image: &Path) -> Populated {
 
     let files = vec![
         ("/big.bin", big.clone()),
-        ("/big.bin:tag", tag),
+        ("/big.bin:tag", tag.clone()),
         ("/small.txt", small),
         ("/empty", Vec::new()),
         ("/docs/link.bin", big),
+        ("/docs/link.bin:tag", tag),
         ("/docs/note.txt", note),
         ("/docs/sub/deep.txt", deep),
     ];

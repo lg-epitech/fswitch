@@ -66,18 +66,23 @@ pub(crate) fn state(
     let stated =
         le::u32(&header, 16).filter(|&size| header.starts_with(b"RSTR") && is_page_size(size));
     let Some(page) = stated else {
-        // The first page is lost, and with it the journal's state, unless there never was one.
+        // The first page is lost, and with it the journal's state, unless there never was one,
+        // which only a header that is erased leaves to find out.
+        let corrupt = Ok((LogFileState::Corrupt, DEFAULT_RESTART_LEN));
+        if header.len() != PAGE_HEADER || header.iter().any(|&byte| byte != 0xFF) {
+            return corrupt;
+        }
         // Only a journal erased as far as a second page could lie at any size is empty: erased
         // bytes where pages of the default size would lie may be the lost first page of a
         // larger size, whose second page survives.
         let head = read(2 * u64::from(MAX_PAGE))?;
         let len = head.len() as u64;
         let empty = len >= DEFAULT_RESTART_LEN && head.iter().all(|&byte| byte == 0xFF);
-        return Ok(if empty {
-            (LogFileState::Empty, len)
+        return if empty {
+            Ok((LogFileState::Empty, len))
         } else {
-            (LogFileState::Corrupt, DEFAULT_RESTART_LEN)
-        });
+            corrupt
+        };
     };
     let (page, len) = (page as usize, 2 * u64::from(page));
     let mut head = read(len)?;

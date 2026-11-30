@@ -110,7 +110,7 @@ pub(crate) fn stored_len(stream: &Stream, cluster: u64) -> u64 {
         Content::Resident(data) => data.len() as u64,
         Content::NonResident(data) => {
             let leading = data.runs.iter().take_while(|run| run.lcn.is_some());
-            let clusters: u64 = leading.map(|run| run.clusters).sum();
+            let clusters = leading.fold(0u64, |sum, run| sum.saturating_add(run.clusters));
             data.data_size
                 .min(data.initialized_size)
                 .min(clusters.saturating_mul(cluster))

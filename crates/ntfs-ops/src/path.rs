@@ -370,9 +370,13 @@ impl Builder<'_> {
     }
 }
 
-/// A name as it is shown: decoded lossily, and without the control characters that could
-/// take over a terminal.
+/// A name as it is shown: decoded lossily, and sanitized.
 pub(crate) fn display(name: &NtfsName) -> String {
+    sanitized(&name.to_string())
+}
+
+/// `text` without the control characters that could take over a terminal.
+pub(crate) fn sanitized(text: &str) -> String {
     let shown = |c: char| if c.is_control() { '\u{FFFD}' } else { c };
-    name.to_string().chars().map(shown).collect()
+    text.chars().map(shown).collect()
 }

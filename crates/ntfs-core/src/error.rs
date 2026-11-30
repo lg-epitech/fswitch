@@ -50,8 +50,10 @@ pub enum Diagnostic {
     BackupBootMissing { offset: u64 },
     #[error("backup boot sector cannot be compared: {0}")]
     BackupBootUnreadable(Error),
-    #[error("$MFT record 0 is unusable ({error}); its $MFTMirr copy locates $MFT instead")]
-    MftFromMirror { error: Error },
+    /// `error` is why record 0 could not locate `$MFT`; the damage to any other record has a
+    /// diagnostic of its own.
+    #[error("MFT record {record} is unusable{}; its $MFTMirr copy stands in for it", cause(.error))]
+    MftFromMirror { record: u64, error: Option<Error> },
     #[error("$MFTMirr copy of record {record} differs from $MFT")]
     MftMirrorMismatch { record: u64 },
     #[error("$MFTMirr copy of record {record} cannot be compared: {error}")]
@@ -131,6 +133,12 @@ impl Diagnostic {
             _ => false,
         }
     }
+}
+
+fn cause(error: &Option<Error>) -> String {
+    error
+        .as_ref()
+        .map_or_else(String::new, |error| format!(" ({error})"))
 }
 
 fn index_node(block: Option<u64>) -> String {

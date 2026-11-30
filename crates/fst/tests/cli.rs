@@ -2,13 +2,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use ntfs_core::AttrType;
 use serde_json::Value;
 use testkit::{
-    CLUSTER, LABEL, ROOT, file_name, file_record, file_ref, first_run, install, named,
-    non_resident, open, populated, standard_information, stream_offset,
+    CLUSTER, LABEL, ROOT, directory_record, file_name, file_record, file_ref, first_run, install,
+    named, non_resident, open, populated, record_offset, small_file, standard_information,
+    stream_offset,
 };
 
 const OK: i32 = 0;
@@ -88,6 +89,22 @@ fn answers_for_a_sound_volume_in_text_and_json() {
     ];
     let (_, stdout, _) = fst(&sized);
     assert_eq!(stdout, "/big.bin\n/docs/link.bin\n");
+    // ntfs-3g stamped what it wrote; the records built by hand date from 1601.
+    let dated = |flag: &str, time: &str| {
+        let (code, stdout, stderr) = fst(&["find", image, "--name", "*.txt", flag, time]);
+        assert_eq!(code, OK, "{stderr}");
+        stdout
+    };
+    let old = "/docs/note.txt\n/docs/sub/deep.txt\n";
+    assert_eq!(dated("--modified-before", "1601-01-02"), old);
+    assert_eq!(dated("--modified-before", "1601-01-01T00:00:00Z"), "");
+    assert_eq!(
+        dated("--modified-after", "2020-01-01T00:00:00Z"),
+        "/small.txt\n"
+    );
+    let (code, _, stderr) = fst(&["find", image, "--modified-after", "yesterday"]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains("YYYY-MM-DD"), "{stderr}");
 
     let (code, stdout, _) = fst(&["du", image, "--max-depth", "0", "--json"]);
     assert_eq!(code, OK);
@@ -106,7 +123,7 @@ fn answers_for_a_sound_volume_in_text_and_json() {
     let (code, stdout, _) = fst(&["inspect", image, "/docs/note.txt"]);
     assert_eq!(code, OK);
     assert!(
-        stdout.starts_with("Record 16, sequence 1: file with 1 hard link\n"),
+        stdout.starts_with("Record 16, sequence 1: file with 1 hard link\n  offset      byte "),
         "{stdout}"
     );
     let (code, _, stderr) = fst(&["inspect", image, "/docs/nothing"]);
@@ -175,6 +192,45 @@ fn audit_exit_code_tells_damage_from_inconsistency() {
     let (code, stdout, _) = fst(&["audit", image, "--json"]);
     assert_eq!(code, CORRUPTION);
     assert_eq!(json(&stdout)["summary"]["cross_linked_clusters"], 4);
+
+    // Nor is a volume whose $MFT is lost in both copies anything but damaged, to an audit.
+    for record in [
+        record_offset(&model, 0),
+        model.boot.mft_mirr_lcn as usize * CLUSTER,
+    ] {
+        fixture.volume.0[record + 510] ^= 0xFF;
+    }
+    fs::write(image, &fixture.volume.0).unwrap();
+    let (code, stdout, stderr) = fst(&["audit", image]);
+    assert_eq!((code, stdout.as_str()), (CORRUPTION, ""));
+    assert!(stderr.contains("cannot bootstrap $MFT"), "{stderr}");
+    let (code, ..) = fst(&["info", image]);
+    assert_eq!(code, REFUSED);
+}
+
+#[test]
+fn a_reader_that_hangs_up_is_no_failure() {
+    // Enough files with names long enough for the listing to outgrow the buffer that it is
+    // written through, so that the pipe is found closed in the middle of a JSON document.
+    let image = scratch("cli-pipe.img");
+    let mut volume = testkit::fresh(&image);
+    let model = open(&volume);
+    let (long, directory) = ("\u{20AC}".repeat(255), file_ref(16, 1));
+    let record = directory_record(directory, file_ref(ROOT, 5), &long, &[]);
+    install(&mut volume, &model, &record);
+    for number in 17..24 {
+        let record = small_file(number, directory, &long, b"");
+        install(&mut volume, &model, &record);
+    }
+    fs::write(&image, &volume.0).unwrap();
+
+    let mut find = Command::new(env!("CARGO_BIN_EXE_fst"));
+    find.args(["find", image.to_str().unwrap(), "--json"]);
+    let child = find.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut child = child.unwrap();
+    drop(child.stdout.take());
+    let Output { status, stderr, .. } = child.wait_with_output().unwrap();
+    assert_eq!((status.code(), &stderr[..]), (Some(OK), &b""[..]));
 }
 
 #[test]
@@ -196,6 +252,12 @@ fn refuses_what_it_cannot_work_with() {
     refused(&["info", &bitlocker], "BitLocker-encrypted");
     let ext4 = image("cli-ext4.img", 1080, &[0x53, 0xEF]);
     refused(&["audit", &ext4], "found ext2, ext3 or ext4");
+    // The boot sector that mkfs.ext4 left of the NTFS volume it formatted over.
+    let mut both = fs::read(&ext4).unwrap();
+    both[3..11].copy_from_slice(b"NTFS    ");
+    both[510..512].copy_from_slice(&[0x55, 0xAA]);
+    fs::write(&ext4, both).unwrap();
+    refused(&["audit", &ext4], "both ntfs and ext2, ext3 or ext4");
     let blank = image("cli-blank.img", 0, &[]);
     refused(&["find", &blank], "found no filesystem");
     // Told what to expect, it takes the engine's word for what is there instead.

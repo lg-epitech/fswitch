@@ -5,19 +5,19 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::{fs, str};
+use std::{fs, iter, str};
 
-use ntfs_core::{AttrType, BlockReader, MemReader, VolumeModel};
+use ntfs_core::{AttrType, BlockReader, Content, MemReader, Run, VolumeModel};
 use ntfs_ops::{
     BadRange, Claimant, DuEntry, Feature, FindFilter, InspectTarget, Issue, Kind, PathIndex,
     SalvageOptions, SalvageReport, Severity, SkipReason, Summary, audit, du, find, info, inspect,
     salvage,
 };
 use testkit::{
-    BadSectors, CLUSTER, LABEL, Populated, ROOT, directory_record, file_name, file_record,
+    BadSectors, CLUSTER, LABEL, Populated, ROOT, cloud, directory_record, file_name, file_record,
     file_ref, first_run, index_root, install, mark_bad, mkntfs, named, non_resident, ntfscp, open,
-    pattern, record_offset, resident, small_file, standard_information, stream_offset, symlink,
-    tool, write,
+    pattern, put, record_offset, resident, small_file, standard_information, stream_offset,
+    symlink, tool, utf16, write,
 };
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -259,6 +259,7 @@ fn sound_volume_checks_out_and_answers_match_ground_truth() {
 
     let by_number = inspect(&model, &index, &"#16".parse().unwrap()).unwrap();
     assert_eq!(by_number.paths, ["/docs/note.txt"]);
+    assert_eq!(by_number.offset, Some(record_offset(&model, 16) as u64));
     assert!(inspect(&model, &index, &"/docs/missing".parse().unwrap()).is_none());
     assert!(inspect(&model, &index, &"#19".parse().unwrap()).is_none());
 }
@@ -270,20 +271,22 @@ fn salvage_reproduces_every_file() {
     assert_same(&extracted, &files);
     assert_eq!(
         (report.directories, report.files, report.hard_links),
-        (2, 6, 1)
+        (2, 6, 2)
     );
     let bytes: usize = files.values().map(Vec::len).sum();
-    assert_eq!(report.bytes, (bytes - files["docs/link.bin"].len()) as u64);
+    let linked = files["docs/link.bin"].len() + files["docs/link.bin:tag"].len();
+    assert_eq!(report.bytes, (bytes - linked) as u64);
     assert!(
         report.skipped.is_empty() && report.bad_ranges.is_empty(),
         "{report:?}"
     );
-    // The second name is a link to the first, not a copy of it.
+    // The second name is a link to the first, not a copy of it, and so is its named stream.
     let inode = |name: &str| {
         let path = scratch("ops-sound").join(name);
         fs::metadata(path).unwrap().ino()
     };
     assert_eq!(inode("big.bin"), inode("docs/link.bin"));
+    assert_eq!(inode("big.bin:tag"), inode("docs/link.bin:tag"));
 
     // On request, NTFS's own files come along: $Boot is what the volume starts with, and
     // $MFTMirr what $MFT does.
@@ -321,13 +324,30 @@ fn salvage_leaves_holes_and_unwritten_tails_as_zeroes() {
         non_resident(0x80, &runs, size as u64, valid as u64),
     ];
     install(&mut volume, &model, &file_record(19, 0, &attributes));
+    // A file of as many bytes, all of them written, whose runs end after its first cluster.
+    let attributes = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "cut.bin"),
+        non_resident(0x80, &[(Some(free), 1)], size as u64, size as u64),
+    ];
+    install(&mut volume, &model, &file_record(20, 0, &attributes));
 
     let (report, extracted) = extract(&volume, "ops-holes", false);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     let mut expected = vec![0; size];
     expected[..CLUSTER].copy_from_slice(&stale[..CLUSTER]);
+    let cut = expected.clone();
     expected[3 * CLUSTER..valid].copy_from_slice(&stale[3 * CLUSTER..valid]);
     assert!(extracted["holes.bin"] == expected);
+    // Zeroes that stand for a hole are the file's own. Those that stand for clusters that
+    // nothing locates are on record.
+    assert!(extracted["cut.bin"] == cut);
+    let unmapped = BadRange {
+        path: "/cut.bin".into(),
+        offset: CLUSTER as u64,
+        len: (size - CLUSTER) as u64,
+    };
+    assert_eq!(report.bad_ranges, [unmapped]);
 }
 
 #[test]
@@ -337,10 +357,15 @@ fn salvage_decompresses_what_ntfs3g_compressed() {
     let image = scratch("ops-compressed.img");
     mkntfs(&image, 512, true);
     let text = (0..4000).map(|line| format!("line {line} of a file that compresses well\n"));
+    let mut seed = 5u64;
+    let noise = iter::repeat_with(|| {
+        seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        (seed >> 56) as u8
+    });
     let contents = [
         text.collect::<String>().into_bytes(),
         vec![0; 40_000],
-        pattern(5, 30_000),
+        noise.take(30_000).collect(),
     ];
     let contents = contents.concat();
     ntfscp(&image, "packed.bin", None, &contents);
@@ -368,6 +393,45 @@ fn salvage_decompresses_what_ntfs3g_compressed() {
     let (report, extracted) = extract(&volume, "ops-compressed", false);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     assert!(extracted["packed.bin"] == contents);
+
+    // A bad sector costs all of a unit that was compressed, which only decodes as a whole,
+    // and no more than its cluster of a unit that was stored as it is.
+    let packed = named(&model, "packed.bin").stream(AttrType::DATA, "");
+    let Content::NonResident(data) = &packed.unwrap().content else {
+        panic!("resident")
+    };
+    let run = |wanted: fn(&&Run) -> bool| {
+        let mut stored = data.runs.iter().filter(|run| run.lcn.is_some());
+        stored.find(wanted).unwrap()
+    };
+    let compressed = run(|run| run.vcn % 16 == 0 && run.clusters < 16);
+    // Long enough to hold a whole unit wherever it starts, of which this is the sixth cluster.
+    let verbatim = run(|run| run.clusters >= 31);
+    let sixth = verbatim.vcn.next_multiple_of(16) + 5;
+    let cases = [
+        (compressed.lcn.unwrap(), compressed.vcn..compressed.vcn + 16),
+        (
+            verbatim.lcn.unwrap() + sixth - verbatim.vcn,
+            sixth..sixth + 1,
+        ),
+    ];
+    for (bad, lost) in cases {
+        let (bad, lost) = (bad * 512, lost.start * 512..lost.end * 512);
+        let failing = BadSectors {
+            volume: MemReader(volume.0.clone()),
+            bad: bad..bad + 512,
+        };
+        let (report, extracted) = extract(&failing, "ops-compressed-bad", true);
+        let mut expected = contents.clone();
+        expected[lost.start as usize..lost.end as usize].fill(0);
+        assert!(extracted["packed.bin"] == expected, "{lost:?}");
+        let bad_range = BadRange {
+            path: "/packed.bin".into(),
+            offset: lost.start,
+            len: lost.end - lost.start,
+        };
+        assert_eq!(report.bad_ranges, [bad_range]);
+    }
 }
 
 #[test]
@@ -444,6 +508,108 @@ fn tells_what_a_conversion_cannot_carry_over() {
             ("/junction", SkipReason::ReparsePoint)
         ]
     );
+}
+
+#[test]
+fn salvages_cloud_files_that_are_on_the_volume() {
+    let mut volume = testkit::fresh(&scratch("ops-cloud.img"));
+    let model = open(&volume);
+    let root = file_ref(ROOT, 5);
+    let file = |number, name, data: Vec<u8>| {
+        let attributes = [standard_information(), file_name(root, name), data, cloud()];
+        file_record(number, 0, &attributes)
+    };
+    // One file that OneDrive has downloaded, and one that it holds no more of than the size.
+    let size = 4 * CLUSTER as u64;
+    let records = [
+        file(16, "hydrated.txt", resident(0x80, "", b"all here")),
+        file(
+            17,
+            "placeholder.txt",
+            non_resident(0x80, &[(None, 4)], size, size),
+        ),
+    ];
+    for record in records {
+        install(&mut volume, &model, &record);
+    }
+
+    let (report, extracted) = extract(&volume, "ops-cloud", false);
+    let expected = [("hydrated.txt".to_string(), b"all here".to_vec())];
+    assert_same(&extracted, &Files::from(expected));
+    let [reparsed] = &report.reparse_points[..] else {
+        panic!("{:?}", report.reparse_points)
+    };
+    assert_eq!(reparsed.path, "/hydrated.txt");
+    assert!(
+        reparsed.detail.contains("0x9000001a"),
+        "{}",
+        reparsed.detail
+    );
+    let [skipped] = &report.skipped[..] else {
+        panic!("{:?}", report.skipped)
+    };
+    assert_eq!(
+        (skipped.path.as_str(), skipped.reason),
+        ("/placeholder.txt", SkipReason::ReparsePoint)
+    );
+}
+
+#[test]
+fn names_every_pair_of_claimants_and_counts_each_cluster_once() {
+    let (mut volume, _) = populated();
+    let model = open(&volume);
+    let big = named(&model, "big.bin").record;
+    // Two more files in big.bin's clusters, which overlap one another too, and a bad cluster
+    // where all three lie.
+    let stolen = first_run(&model, big, AttrType::DATA, "").start + 10;
+    let size = 4 * CLUSTER as u64;
+    for (record, name, lcn) in [(19, "first.bin", stolen), (20, "second.bin", stolen + 2)] {
+        let attributes = [
+            standard_information(),
+            file_name(file_ref(ROOT, 5), name),
+            non_resident(0x80, &[(Some(lcn), 4)], size, size),
+        ];
+        install(&mut volume, &model, &file_record(record, 0, &attributes));
+    }
+    mark_bad(&mut volume, &model, stolen + 3);
+
+    let model = open(&volume);
+    assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+    let report = audit(&volume, &model, &PathIndex::build(&model));
+    let owner = |name: &str| claimant(&model, name, &format!("/{name}"));
+    let (big, first, second) = (owner("big.bin"), owner("first.bin"), owner("second.bin"));
+    let mut cross_links = Vec::new();
+    let mut on_bad = Vec::new();
+    for finding in &report.findings {
+        match &finding.issue {
+            Issue::CrossLink {
+                lcn,
+                clusters,
+                claimants,
+            } => cross_links.push((*lcn, *clusters, claimants.clone())),
+            Issue::OnBadClusters {
+                lcn,
+                clusters,
+                claimant,
+            } => on_bad.push((*lcn, *clusters, claimant.clone())),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        cross_links,
+        [
+            (stolen, 4, [big.clone(), first.clone()]),
+            (stolen + 2, 4, [big.clone(), second.clone()]),
+            (stolen + 2, 2, [first.clone(), second.clone()]),
+        ]
+    );
+    // Neither does the list of bad clusters pass for a claimant, nor does a long file hide
+    // the others that lie on one.
+    let bad = stolen + 3;
+    assert_eq!(on_bad, [(bad, 1, big), (bad, 1, first), (bad, 1, second)]);
+    let summary = report.summary;
+    assert_eq!(summary.cross_linked_clusters, 6);
+    assert_eq!((summary.unmarked_clusters, summary.leaked_clusters), (0, 0));
 }
 
 #[test]
@@ -568,6 +734,58 @@ fn holds_directory_indexes_against_the_mft() {
                 if *parent == directory && path == "/docs/ghost.txt"
         ),
         "{stale:?}"
+    );
+    assert_eq!(report.summary.corruptions, 2);
+}
+
+#[test]
+fn holds_index_entries_against_the_directory_they_lie_in() {
+    let (mut volume, _) = populated();
+    let model = open(&volume);
+    // docs with an index that lists link.bin twice, and note.txt under a key that names
+    // record 99 as its directory.
+    let docs = named(&model, "docs");
+    let big = named(&model, "big.bin");
+    let link = (file_ref(big.record, big.sequence), "link.bin");
+    let children = [
+        link,
+        link,
+        (file_ref(16, 1), "note.txt"),
+        (file_ref(17, 1), "sub"),
+    ];
+    let own = file_ref(docs.record, docs.sequence);
+    let mut record = directory_record(own, file_ref(ROOT, 5), "docs", &children);
+    let name = utf16("note.txt");
+    let key = record.windows(name.len()).position(|bytes| bytes == name);
+    put(
+        &mut record,
+        key.unwrap() - 0x42,
+        file_ref(99, 1).to_le_bytes(),
+    );
+    install(&mut volume, &model, &record);
+
+    let model = open(&volume);
+    assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+    let report = audit(&volume, &model, &PathIndex::build(&model));
+    let [misplaced, duplicate, _] = &report.findings[..] else {
+        panic!("{:#?}", report.findings)
+    };
+    let directory = docs.record;
+    assert!(
+        matches!(
+            &misplaced.issue,
+            Issue::MisplacedIndexEntry { directory: lies_in, record: 16, path, parent: 99, parent_sequence: 1 }
+                if *lies_in == directory && path == "/docs/note.txt"
+        ),
+        "{misplaced:?}"
+    );
+    assert!(
+        matches!(
+            &duplicate.issue,
+            Issue::DuplicateIndexEntry { directory: lies_in, record, path }
+                if *lies_in == directory && *record == big.record && path == "/docs/link.bin"
+        ),
+        "{duplicate:?}"
     );
     assert_eq!(report.summary.corruptions, 2);
 }
@@ -823,15 +1041,14 @@ fn never_writes_outside_the_output_directory() {
     ];
     let expected = expected.map(|(name, contents)| (name.to_string(), contents.to_vec()));
     assert_same(&extracted, &Files::from(expected));
-    // `tree` found a plain directory where the link would have been.
-    let [skipped] = &report.skipped[..] else {
-        panic!("{:?}", report.skipped)
+    // `tree` found a plain directory where the link would have been, which is on record as
+    // extracted, not as left out.
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    let [reparsed] = &report.reparse_points[..] else {
+        panic!("{:?}", report.reparse_points)
     };
-    assert_eq!(
-        (skipped.path.as_str(), skipped.reason),
-        ("/evil", SkipReason::ReparsePoint)
-    );
-    assert!(skipped.detail.contains("symlink"), "{}", skipped.detail);
+    assert_eq!((reparsed.path.as_str(), reparsed.record), ("/evil", 20));
+    assert!(reparsed.detail.contains("symlink"), "{}", reparsed.detail);
 
     // Nor is anything written into a directory that holds something already.
     let model = open(&volume);

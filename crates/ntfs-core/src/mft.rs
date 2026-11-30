@@ -82,11 +82,16 @@ pub(crate) fn load(
 ) -> Result<Vec<File>, Error> {
     let (mft, mirrored) = bootstrap(reader, boot, diagnostics)?;
     let mut slots = scan(reader, boot, &mft, diagnostics);
-    // The scan found record 0 no more usable than the bootstrap did, and has said so; the copy
-    // that stood in there stands in here too.
-    if let (Some(slot), Some(record)) = (slots.first_mut(), mirrored) {
+    // A record 0 that the scan found no more usable than the bootstrap did, and has said so,
+    // gives way to the copy that stood in there. One that parses stays, as what the volume
+    // holds, however unfit it was to locate `$MFT`.
+    if let (Some(slot), Some((record, found))) = (slots.first_mut(), mirrored)
+        && !matches!(slot, Slot::Live(primary) if primary.base.is_none())
+    {
         *slot = Slot::Live(record);
+        diagnostics.extend(found);
     }
+    restore(reader, boot, &mut slots, diagnostics);
 
     let mut files = Vec::new();
     for number in 0..slots.len() {
@@ -172,55 +177,61 @@ pub(crate) fn load(
     Ok(files)
 }
 
-/// Assembles the complete `$MFT` data stream from record 0, following its attribute list into
-/// extension records when the MFT is fragmented enough to need them.
-///
-/// A record 0 that cannot be used gives way to its copy in `$MFTMirr`, which is then returned
-/// as well.
+/// Record 0 as `$MFTMirr` holds it, with whatever was found wrong with its attributes.
+type Mirrored = (Record, Vec<Diagnostic>);
+
+/// Locates `$MFT` through record 0. One that cannot be used gives way to its copy in
+/// `$MFTMirr`, which is then returned as well.
 fn bootstrap(
     reader: &dyn BlockReader,
     boot: &BootSector,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(Stream, Option<Record>), Error> {
+) -> Result<(Stream, Option<Mirrored>), Error> {
+    // The scan parses the primary again, and reports whatever is wrong with its attributes.
+    let error = match locate(reader, boot, boot.mft_lcn, &mut Vec::new()) {
+        Ok((mft, _)) => return Ok((mft, None)),
+        Err(error) => error,
+    };
+    let mut found = Vec::new();
+    // Whatever the copy lacks, the primary's failure is the one worth reporting.
+    let Ok((mft, copy)) = locate(reader, boot, boot.mft_mirr_lcn, &mut found) else {
+        return Err(error);
+    };
+    let (record, error) = (0, Some(error));
+    diagnostics.push(Diagnostic::MftFromMirror { record, error });
+    Ok((mft, Some((copy, found))))
+}
+
+/// Assembles the complete `$MFT` data stream from the copy of record 0 at `lcn`, following its
+/// attribute list into extension records when the MFT is fragmented enough to need them. Also
+/// returns the record itself.
+fn locate(
+    reader: &dyn BlockReader,
+    boot: &BootSector,
+    lcn: u64,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Stream, Record), Error> {
     let size = boot.mft_record_size as usize;
     let is_data = |extent: &Extent| {
         let stream = &extent.stream;
         let non_resident = matches!(stream.content, Content::NonResident(_));
         stream.ty == AttrType::DATA && stream.name.units().is_empty() && non_resident
     };
-    let parse = |number, raw: &mut [u8], what| {
-        let record = parse_record(number, raw, &mut Vec::new()).ok().flatten();
-        record.ok_or(Error::MftBootstrap(what))
-    };
     let mut raw = vec![0; size];
-    let base_at = |lcn: u64, raw: &mut [u8]| {
-        let offset = lcn * u64::from(boot.cluster_size);
-        reader
-            .read_exact_at(offset, raw)
-            .map_err(Error::io(offset))?;
-        let base = parse(0, raw, "record 0 is damaged")?;
-        if base.base.is_some() {
-            return Err(Error::MftBootstrap("record 0 is an extension record"));
-        }
-        Ok(base)
-    };
-
-    let (base, mirrored) = match base_at(boot.mft_lcn, &mut raw) {
-        Ok(base) => (base, None),
-        Err(error) => {
-            // Whatever the copy lacks, the primary's failure is the one worth reporting.
-            let Ok(copy) = base_at(boot.mft_mirr_lcn, &mut raw) else {
-                return Err(error);
-            };
-            diagnostics.push(Diagnostic::MftFromMirror { error });
-            (copy.clone(), Some(copy))
-        }
-    };
+    let offset = lcn * u64::from(boot.cluster_size);
+    reader
+        .read_exact_at(offset, &mut raw)
+        .map_err(Error::io(offset))?;
+    let base = parse_record(0, &mut raw, diagnostics).ok().flatten();
+    let base = base.ok_or(Error::MftBootstrap("record 0 is damaged"))?;
+    if base.base.is_some() {
+        return Err(Error::MftBootstrap("record 0 is an extension record"));
+    }
     let owner = FileRef {
         record: 0,
         sequence: base.sequence,
     };
-    let mut extents = base.extents;
+    let mut extents = base.extents.clone();
     let data = extents
         .iter()
         .position(|extent| is_data(extent) && extent.lowest_vcn == 0);
@@ -253,7 +264,10 @@ fn bootstrap(
             if read_stream_range(reader, boot, &mft, offset, &mut raw)? != size {
                 return Err(Error::MftBootstrap("extension record lies outside $MFT"));
             }
-            let record = parse(entry.file.record, &mut raw, "extension record is damaged")?;
+            // The scan comes by this record too, and reports what its attributes lack.
+            let record = parse_record(entry.file.record, &mut raw, &mut Vec::new());
+            let record = record.ok().flatten();
+            let record = record.ok_or(Error::MftBootstrap("extension record is damaged"))?;
             if record.base != Some(owner) || record.sequence != entry.file.sequence {
                 return Err(Error::MftBootstrap(
                     "extension record belongs to another file",
@@ -274,7 +288,37 @@ fn bootstrap(
             "$MFT is sparse, compressed or encrypted",
         ));
     }
-    Ok((mft, mirrored))
+    Ok((mft, base))
+}
+
+/// Has the copies in `$MFTMirr` stand in for those of the records behind record 0 that the
+/// scan lost, each of which it has reported. A copy is taken only if it parses as a base record,
+/// which from NTFS 3.1 on means that it carries the number of the one it replaces.
+fn restore(
+    reader: &dyn BlockReader,
+    boot: &BootSector,
+    slots: &mut [Slot],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let size = u64::from(boot.mft_record_size);
+    let mirror = boot.mft_mirr_lcn * u64::from(boot.cluster_size);
+    let mut raw = vec![0; size as usize];
+    for (record, slot) in (0..MIRRORED_RECORDS).zip(slots).skip(1) {
+        if !matches!(slot, Slot::Lost) {
+            continue;
+        }
+        let mut found = Vec::new();
+        let read = reader.read_exact_at(mirror + record * size, &mut raw);
+        let copy = read
+            .ok()
+            .and_then(|()| parse_record(record, &mut raw, &mut found).ok().flatten());
+        if let Some(copy) = copy.filter(|copy| copy.base.is_none()) {
+            *slot = Slot::Live(copy);
+            let error = None;
+            diagnostics.push(Diagnostic::MftFromMirror { record, error });
+            diagnostics.extend(found);
+        }
+    }
 }
 
 /// Compares the first records of `$MFT` with their copies in `$MFTMirr`.

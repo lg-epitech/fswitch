@@ -1,6 +1,7 @@
 //! Questions answered from the MFT alone, without reading a byte of file contents: volume
 //! summary, search, disk usage and record dumps.
 
+use std::error::Error;
 use std::fmt;
 use std::num::ParseIntError;
 use std::str::FromStr;
@@ -12,6 +13,7 @@ use ntfs_core::{
 use serde::Serialize;
 
 use crate::PathIndex;
+use crate::path::{display, sanitized};
 
 /// What `fst info` prints. State that could not be determined is `None`; the volume's
 /// diagnostics say why.
@@ -36,7 +38,7 @@ pub struct VolumeInfo {
     pub mft_fragments: usize,
     /// Files and directories in use.
     pub files: usize,
-    /// Whether `$Volume` flags the volume as not cleanly dismounted.
+    /// Whether `$Volume` flags the volume as not cleanly dismounted, or as left to chkdsk.
     pub dirty: Option<bool>,
     pub logfile: Option<&'static str>,
     pub hibernation: &'static str,
@@ -61,7 +63,8 @@ pub fn info(model: &VolumeModel) -> VolumeInfo {
                 .runs
                 .iter()
                 .filter_map(|run| Some((run.lcn?, run.clusters)));
-            let jumps = runs.filter(|&(lcn, clusters)| end.replace(lcn + clusters) != Some(lcn));
+            let jumps = runs
+                .filter(|&(lcn, clusters)| end.replace(lcn.saturating_add(clusters)) != Some(lcn));
             jumps.count()
         }
         _ => 0,
@@ -69,8 +72,9 @@ pub fn info(model: &VolumeModel) -> VolumeInfo {
     let allocated = model.bitmap.as_ref().map(|bitmap| bitmap.allocated());
     let free = allocated.map(|allocated| boot.total_clusters() - allocated);
     let volume = model.volume_info;
+    let unclean = VolumeInformation::DIRTY | VolumeInformation::CHKDSK_UNDERWAY;
     VolumeInfo {
-        label: model.volume_name.as_ref().map(|label| label.to_string()),
+        label: model.volume_name.as_ref().map(display),
         serial: format!("{:016X}", boot.volume_serial),
         ntfs_version: volume.map(|volume| format!("{}.{}", volume.major, volume.minor)),
         bytes_per_sector: boot.bytes_per_sector,
@@ -85,7 +89,7 @@ pub fn info(model: &VolumeModel) -> VolumeInfo {
         mft_records: mft.map_or(0, Stream::size) / u64::from(boot.mft_record_size),
         mft_fragments,
         files: model.files.len(),
-        dirty: volume.map(|volume| volume.flags & VolumeInformation::DIRTY != 0),
+        dirty: volume.map(|volume| volume.flags & unclean != 0),
         logfile: model.logfile.map(|state| match state {
             LogFileState::Clean => "clean",
             LogFileState::Empty => "empty",
@@ -119,11 +123,93 @@ pub struct FindFilter {
     pub name: Option<String>,
     /// NTFS names are not, so neither is matching unless asked.
     pub case_sensitive: bool,
-    /// What follows the name's last dot, given with or without one.
+    /// What follows the name's last dot, given with or without one. A name that only starts
+    /// with a dot has no extension.
     pub ext: Option<String>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     pub kind: Option<Kind>,
+    /// Keeps what was last modified at this time or later.
+    pub modified_after: Option<FileTime>,
+    /// Keeps what was last modified earlier than this time.
+    pub modified_before: Option<FileTime>,
+}
+
+/// A point in time as NTFS keeps it: in 100 ns ticks since 1601-01-01 UTC. Parsed from
+/// `YYYY-MM-DD`, which is that day's first tick, or `YYYY-MM-DDTHH:MM:SSZ`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileTime(pub u64);
+
+/// Why a string is no [`FileTime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidTime;
+
+impl fmt::Display for InvalidTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected a date from 1601 on as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ")
+    }
+}
+
+impl Error for InvalidTime {}
+
+impl FromStr for FileTime {
+    type Err = InvalidTime;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        /// Three numbers of the given widths with `separator` between them.
+        fn fields(text: &str, separator: char, widths: [usize; 3]) -> Option<[u64; 3]> {
+            let mut parts = text.split(separator);
+            let mut fields = [0; 3];
+            for (field, width) in fields.iter_mut().zip(widths) {
+                let part = parts.next().filter(|part| part.len() == width)?;
+                // Parsing alone would let a sign through.
+                let digits = part.bytes().all(|byte| byte.is_ascii_digit());
+                *field = part.parse().ok().filter(|_| digits)?;
+            }
+            parts.next().is_none().then_some(fields)
+        }
+
+        let parse = || {
+            let (date, time) = match text.split_once('T') {
+                Some((date, time)) => (date, time.strip_suffix('Z')?),
+                None => (text, "00:00:00"),
+            };
+            let [year, month, day] = fields(date, '-', [4, 2, 2])?;
+            let [hour, minute, second] = fields(time, ':', [2, 2, 2])?;
+            let leap =
+                year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+            let days = [
+                31,
+                28 + u64::from(leap),
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            let days = *days.get(month.checked_sub(1)? as usize)?;
+            let valid = year >= 1601 && (1..=days).contains(&day);
+            if !valid || hour >= 24 || minute >= 60 || second >= 60 {
+                return None;
+            }
+            // The inverse of what `timestamp` does: the year starts in March, so that the leap
+            // day ends it.
+            let year = year - u64::from(month <= 2);
+            let (era, year_of_era) = (year / 400, year % 400);
+            let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+            let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+            let day_of_era = 365 * year_of_era + year_of_era / 4 - year_of_era / 100 + day_of_year;
+            let days = era * 146_097 + day_of_era - EPOCH_DAY;
+            let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+            Some(Self(seconds * TICKS_PER_SECOND))
+        };
+        parse().ok_or(InvalidTime)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -164,12 +250,20 @@ pub fn find(model: &VolumeModel, index: &PathIndex, filter: &FindFilter) -> Vec<
         } else {
             Kind::File
         };
+        // A file without timestamps is neither before nor after anything.
+        let modified = file.standard_info.map(|info| FileTime(info.modified));
         let mut keep = filter.kind.is_none_or(|wanted| wanted == kind)
             && filter.min_size.is_none_or(|min| size >= min)
-            && filter.max_size.is_none_or(|max| size <= max);
+            && filter.max_size.is_none_or(|max| size <= max)
+            && filter
+                .modified_after
+                .is_none_or(|after| modified >= Some(after))
+            && filter
+                .modified_before
+                .is_none_or(|before| modified.is_some_and(|at| at < before));
         if keep && (pattern.is_some() || ext.is_some()) {
             let name = fold(&node.name);
-            let dot = name.iter().rposition(|&c| c == '.');
+            let dot = name.iter().rposition(|&c| c == '.').filter(|&dot| dot > 0);
             keep = pattern.as_ref().is_none_or(|pattern| glob(pattern, &name))
                 && ext
                     .as_ref()
@@ -182,7 +276,7 @@ pub fn find(model: &VolumeModel, index: &PathIndex, filter: &FindFilter) -> Vec<
                 is_directory: node.is_directory,
                 size,
                 allocated: allocated(file, cluster),
-                modified: file.standard_info.map(|info| timestamp(info.modified)),
+                modified: modified.map(|at| timestamp(at.0)),
             });
         }
     }
@@ -315,6 +409,9 @@ impl FromStr for InspectTarget {
 #[derive(Clone, Debug, Serialize)]
 pub struct Inspection {
     pub record: u64,
+    /// Where on the volume the record starts, in bytes; `None` if `$MFT` maps no cluster
+    /// there.
+    pub offset: Option<u64>,
     pub sequence: u16,
     pub hard_links: u16,
     pub is_directory: bool,
@@ -419,8 +516,23 @@ pub fn inspect(
     let flags = info.map_or(0, |info| info.dos_attributes);
     let set = DOS_ATTRIBUTES.iter().filter(|(flag, _)| flags & flag != 0);
     let wsl = file.wsl;
+    let within = file.record * u64::from(model.boot.mft_record_size);
+    let mft = model.file(0).map(|mft| mft.stream(AttrType::DATA, ""));
+    let offset = match mft.flatten().map(|mft| &mft.content) {
+        Some(Content::NonResident(data)) => {
+            let vcn = within / cluster;
+            let run = data
+                .runs
+                .iter()
+                .find(|run| (run.vcn..run.vcn + run.clusters).contains(&vcn));
+            let lcn = run.and_then(|run| run.lcn?.checked_add(vcn - run.vcn));
+            lcn.and_then(|lcn| lcn.checked_mul(cluster)?.checked_add(within % cluster))
+        }
+        _ => None,
+    };
     Some(Inspection {
         record: file.record,
+        offset,
         sequence: file.sequence,
         hard_links: file.hard_links,
         is_directory: file.is_directory,
@@ -429,7 +541,7 @@ pub fn inspect(
             .names
             .iter()
             .map(|name| NameInfo {
-                name: name.name.to_string(),
+                name: display(&name.name),
                 namespace: match name.namespace {
                     Namespace::Posix => "posix",
                     Namespace::Win32 => "win32",
@@ -493,13 +605,14 @@ fn stream_info(stream: &Stream, cluster: u64) -> StreamInfo {
     }
 }
 
-/// A reparse point's kind in a word, and where it points if it is a link.
+/// A reparse point's kind in a word, and where it points if it is a link, sanitized.
 pub(crate) fn reparse_kind(kind: &ReparseKind) -> (&'static str, Option<String>) {
     match kind {
-        ReparseKind::Symlink { target, .. } => ("symlink", Some(target.to_string())),
-        ReparseKind::Junction { target } => ("junction", Some(target.to_string())),
+        ReparseKind::Symlink { target, .. } => ("symlink", Some(display(target))),
+        ReparseKind::Junction { target } => ("junction", Some(display(target))),
         ReparseKind::WslSymlink { target } => {
-            ("wsl-symlink", Some(String::from_utf8_lossy(target).into()))
+            let target = sanitized(&String::from_utf8_lossy(target));
+            ("wsl-symlink", Some(target))
         }
         ReparseKind::Wof => ("wof", None),
         ReparseKind::Dedup => ("dedup", None),
@@ -508,7 +621,7 @@ pub(crate) fn reparse_kind(kind: &ReparseKind) -> (&'static str, Option<String>)
     }
 }
 
-/// A stream as NTFS writes it: the attribute type, then the name if there is one.
+/// A stream as NTFS writes it: the attribute type, then the name if there is one, sanitized.
 pub(crate) fn stream_label(stream: &Stream) -> String {
     let ty = match stream.ty {
         AttrType::ATTRIBUTE_LIST => "$ATTRIBUTE_LIST".into(),
@@ -529,7 +642,7 @@ pub(crate) fn stream_label(stream: &Stream) -> String {
     if stream.name.units().is_empty() {
         ty
     } else {
-        format!("{ty}:{}", stream.name)
+        format!("{ty}:{}", display(&stream.name))
     }
 }
 
@@ -552,14 +665,17 @@ fn allocated(file: &File, cluster: u64) -> u64 {
         .saturating_mul(cluster)
 }
 
+const TICKS_PER_SECOND: u64 = 10_000_000;
+/// 1601-01-01 as a count of days from 0000-03-01.
+const EPOCH_DAY: u64 = 584_694;
+
 /// Renders a FILETIME, 100 ns ticks since 1601-01-01 UTC, as an RFC 3339 timestamp.
 pub(crate) fn timestamp(filetime: u64) -> String {
-    const TICKS_PER_SECOND: u64 = 10_000_000;
     let (seconds, ticks) = (filetime / TICKS_PER_SECOND, filetime % TICKS_PER_SECOND);
     let (days, second) = (seconds / 86_400, seconds % 86_400);
     // Days to civil date after Howard Hinnant's algorithm: count from 0000-03-01, so that the
-    // leap day ends a year, in eras of 400 years. 1601-01-01 is day 584,694 of that count.
-    let day = days + 584_694;
+    // leap day ends a year, in eras of 400 years.
+    let day = days + EPOCH_DAY;
     let (era, day_of_era) = (day / 146_097, day % 146_097);
     let year_of_era =
         (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
@@ -620,5 +736,24 @@ mod tests {
             timestamp(94_405_824_000_000_000),
             "1900-03-01T00:00:00.0000000Z"
         );
+
+        // And back: a date is its first tick.
+        let parsed = |text: &str| text.parse::<FileTime>().map(|time| time.0);
+        assert_eq!(parsed("1601-01-01"), Ok(0));
+        assert_eq!(parsed("1970-01-01T00:00:00Z"), Ok(116_444_736_000_000_000));
+        assert_eq!(parsed("2000-03-01"), Ok(march));
+        assert_eq!(parsed("2000-02-29T23:59:59Z"), Ok(march - TICKS_PER_SECOND));
+        for invalid in [
+            "1900-02-29",
+            "1600-12-31",
+            "2000-13-01",
+            "2000-1-01",
+            "+200-01-01",
+            "2000-01-01T24:00:00Z",
+            "2000-01-01T00:00:00",
+            "2000-01-01 00:00:00Z",
+        ] {
+            assert_eq!(parsed(invalid), Err(InvalidTime), "{invalid}");
+        }
     }
 }

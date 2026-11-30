@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ntfs_core::FileReader;
-use ntfs_ops::InspectTarget;
+use ntfs_ops::{FileTime, InspectTarget};
 
 use crate::source::SourceFs;
 
@@ -49,7 +49,7 @@ enum Command {
     Info(Source),
     /// Check a volume's structures against one another
     Audit(Source),
-    /// List files by name, extension, size or type
+    /// List files by name, extension, size, type or time of last change
     Find {
         #[command(flatten)]
         source: Source,
@@ -68,6 +68,12 @@ enum Command {
         max_size: Option<u64>,
         #[arg(long = "type", value_enum)]
         kind: Option<EntryType>,
+        /// Keep what was last modified at this time or later, in UTC
+        #[arg(long, value_name = "YYYY-MM-DD[THH:MM:SSZ]")]
+        modified_after: Option<FileTime>,
+        /// Keep what was last modified before this time, in UTC
+        #[arg(long, value_name = "YYYY-MM-DD[THH:MM:SSZ]")]
+        modified_before: Option<FileTime>,
     },
     /// Add up the space that each directory takes
     Du {
@@ -131,9 +137,12 @@ fn main() -> ExitCode {
     match run(&cli.command) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            let closed = |error: &io::Error| error.kind() == io::ErrorKind::BrokenPipe;
+            // What a write failed with, whether or not it was a JSON document's.
+            let json = error.downcast_ref::<serde_json::Error>();
+            let failure = json.and_then(serde_json::Error::io_error_kind);
+            let failure = failure.or_else(|| error.downcast_ref().map(io::Error::kind));
             // A reader that hung up, `head` say, has all it asked for.
-            if error.downcast_ref().is_some_and(closed) {
+            if failure == Some(io::ErrorKind::BrokenPipe) {
                 return ExitCode::from(OK);
             }
             eprintln!("fst: {}: {error}", cli.command.source().device.display());

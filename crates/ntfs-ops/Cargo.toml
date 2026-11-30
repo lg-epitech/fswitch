@@ -1,6 +1,8 @@
 [package]
 name = "ntfs-ops"
 description = "Mount-free NTFS audit, search, disk usage, inspection and salvage"
+keywords = ["ntfs", "filesystem", "recovery", "forensics", "audit"]
+categories = ["filesystem"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

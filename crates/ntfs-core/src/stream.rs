@@ -197,17 +197,15 @@ fn read_compressed(
         }
         if real == 0 {
             head.fill(0);
+        } else if real == mapped {
+            // Stored as it is, so that nothing but what was asked for needs reading.
+            read_plain(reader, boot, data, pos, head)?;
         } else {
             let stored = &mut stored[..(real * cluster) as usize];
             read_plain(reader, boot, data, start, stored)?;
-            let plain = if real == mapped {
-                &*stored
-            } else {
-                unit.fill(0);
-                lznt1::decompress(stored, &mut unit)?;
-                &unit
-            };
-            head.copy_from_slice(&plain[skip..skip + head.len()]);
+            unit.fill(0);
+            lznt1::decompress(stored, &mut unit)?;
+            head.copy_from_slice(&unit[skip..skip + head.len()]);
         }
         pos += head.len() as u64;
         buf = rest;

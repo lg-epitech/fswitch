@@ -2,17 +2,20 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, ErrorKind};
+use std::mem;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use ntfs_core::{
-    AttrType, BlockReader, BootSector, Content, Error, Stream, VolumeModel, read_stream_range,
+    AttrType, BlockReader, BootSector, Content, Error, File, NonResident, ReparseKind, Stream,
+    VolumeModel, read_stream_range,
 };
 use serde::Serialize;
 
 use crate::PathIndex;
+use crate::path::display;
 use crate::query::reparse_kind;
 
 /// Bytes copied per read: the most of any file that is ever held in memory.
@@ -27,7 +30,8 @@ pub struct SalvageOptions {
     /// Where the files go. Created if missing, and refused unless empty.
     pub out_dir: PathBuf,
     /// Carry on past clusters that cannot be read, leaving zeroes in their place and a record
-    /// in [`SalvageReport::bad_ranges`], rather than give up on the file.
+    /// in [`SalvageReport::bad_ranges`], rather than give up on the file. What no run of a
+    /// file maps is left out and recorded like that in any case.
     pub skip_bad_sectors: bool,
     /// Also extract NTFS's own metadata files and what lies in `$Extend`.
     pub include_system: bool,
@@ -38,13 +42,18 @@ pub struct SalvageReport {
     pub directories: u64,
     /// Files written, alternate data streams among them: each is a file called `name:stream`.
     pub files: u64,
-    /// Further names of files already written, linked to them.
+    /// Further names of files already written, linked to them: one for each stream of each
+    /// name.
     pub hard_links: u64,
     /// Logical size of everything written, holes and unreadable ranges included.
     pub bytes: u64,
     /// What was left out, and why.
     pub skipped: Vec<Skipped>,
-    /// Stretches of written files that could not be read and hold zeroes instead.
+    /// Reparse points that were extracted all the same, as the plain files and directories
+    /// that the volume also holds them as.
+    pub reparse_points: Vec<Reparsed>,
+    /// Stretches of written files that could not be read, or that no run maps, and that hold
+    /// zeroes instead.
     pub bad_ranges: Vec<BadRange>,
 }
 
@@ -73,13 +82,22 @@ pub struct Skipped {
 pub enum SkipReason {
     /// EFS-encrypted: without the key, the clusters hold nothing of use.
     Encrypted,
-    /// The contents, if any, are not in the file's own stream. A directory is still created
-    /// and filled, as a plain one.
+    /// The contents, if any, are not in the file's own stream, or the directory's own index.
+    /// An empty directory is still created.
     ReparsePoint,
     /// The volume would not give the contents up.
     Unreadable,
     /// The output directory would not take the name or the size.
     Unwritable,
+}
+
+/// A reparse point that was extracted as what the volume holds of it.
+#[derive(Debug, Serialize)]
+pub struct Reparsed {
+    pub path: String,
+    pub record: u64,
+    /// The kind of reparse point, its tag and, for a link, the target that was not followed.
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -112,8 +130,8 @@ struct Job<'a> {
 ///
 /// No name on the volume can make a path leave the output directory: every component is
 /// stripped of separators, is never `.` or `..`, and is created anew in a directory that this
-/// run created, so that none leads through a symlink either. Reparse points are never
-/// recreated as links.
+/// run created, so that none leads through a symlink either and nothing is ever written over.
+/// Reparse points are never recreated as links.
 pub fn salvage(
     reader: &dyn BlockReader,
     model: &VolumeModel,
@@ -124,14 +142,16 @@ pub fn salvage(
     fs::create_dir_all(out)?;
     if fs::read_dir(out)?.next().is_some() {
         let message = format!("output directory {} is not empty", out.display());
-        return Err(io::Error::new(io::ErrorKind::DirectoryNotEmpty, message));
+        return Err(io::Error::new(ErrorKind::DirectoryNotEmpty, message));
     }
 
     let nodes = index.nodes();
     let mut report = SalvageReport::default();
     let mut dirs = vec![out.clone()];
     let mut jobs = Vec::new();
-    // Files with several names: the job that writes each, and the names still to link to it.
+    // Files with several names: which of them the walk has come by, the job that writes each
+    // of their streams, and the further names to link to what it wrote.
+    let mut met = vec![false; model.files.len()];
     let mut written = HashMap::new();
     let mut links = Vec::new();
     let mut queue = VecDeque::from([(0, 0)]);
@@ -165,32 +185,57 @@ pub fn salvage(
                 let target = target.map(|target| format!(" to {target}"));
                 let target = target.unwrap_or_default();
                 let detail = format!("{kind} (tag {:#010x}){target}", reparse.tag);
-                report.skip(index.path(child), record, SkipReason::ReparsePoint, detail);
-                if !entry.is_directory {
-                    continue;
+                let path = index.path(child);
+                // A directory is extracted as the plain one that it also is, which only leaves
+                // something out if it comes out empty.
+                let kept = if entry.is_directory {
+                    !index.children(child).is_empty()
+                } else {
+                    holds_contents(file, &reparse.kind)
+                };
+                if kept {
+                    let record = file.record;
+                    report.reparse_points.push(Reparsed {
+                        path,
+                        record,
+                        detail,
+                    });
+                } else {
+                    report.skip(path, record, SkipReason::ReparsePoint, detail);
+                    if !entry.is_directory {
+                        continue;
+                    }
                 }
             }
-            if let Some(&job) = written.get(&at) {
-                links.push((job, dir, name));
-                continue;
-            }
-            let streams = file.streams.iter();
+            let again = mem::replace(&mut met[at], true);
+            let linked = index.nodes_of(at).len() > 1;
             let mut contents = false;
-            for stream in streams.filter(|stream| stream.ty == AttrType::DATA) {
+            for (which, stream) in file.streams.iter().enumerate() {
+                if stream.ty != AttrType::DATA {
+                    continue;
+                }
                 let unnamed = stream.name.units().is_empty() && !entry.is_directory;
                 contents |= unnamed;
+                // After the name that the file itself goes by here, which a duplicate changed.
                 let name = if unnamed {
                     name.clone()
                 } else {
-                    unique(&mut taken, &format!("{}:{}", entry.name, stream.name))
+                    unique(&mut taken, &format!("{name}:{}", stream.name))
                 };
+                if again {
+                    // A stream that was left out is on record under the file's first name.
+                    if let Some(&job) = written.get(&(at, which)) {
+                        links.push((job, child, dir, name));
+                    }
+                    continue;
+                }
                 if stream.encrypted {
                     let path = stream_path(index, child, stream);
                     report.skip(path, record, SkipReason::Encrypted, String::new());
                     continue;
                 }
-                if unnamed && index.nodes_of(at).len() > 1 {
-                    written.insert(at, jobs.len());
+                if linked {
+                    written.insert((at, which), jobs.len());
                 }
                 let lcn = match &stream.content {
                     Content::Resident(_) => None,
@@ -206,7 +251,7 @@ pub fn salvage(
                 });
             }
             // NTFS keeps some of its own files as nothing but indexes or named streams.
-            if !contents && !entry.is_directory && !entry.system {
+            if !contents && !again && !entry.is_directory && !entry.system {
                 let detail = "the record holds no $DATA stream".into();
                 report.skip(index.path(child), record, SkipReason::Unreadable, detail);
             }
@@ -223,8 +268,13 @@ pub fn salvage(
         let job = &jobs[at];
         let dest = dirs[job.dir].join(&job.name);
         let path = || stream_path(index, job.node, job.stream);
-        let skip_bad = options.skip_bad_sectors;
-        match extract(reader, &model.boot, job.stream, &dest, skip_bad, &mut buf)? {
+        let source = Source {
+            reader,
+            boot: &model.boot,
+            stream: job.stream,
+            skip_bad: options.skip_bad_sectors,
+        };
+        match source.extract(&dest, &mut buf)? {
             Ok(bad) => {
                 done[at] = true;
                 report.files += 1;
@@ -239,18 +289,38 @@ pub fn salvage(
             Err((reason, detail)) => report.skip(path(), Some(job.record), reason, detail),
         }
     }
-    for (job, dir, name) in links {
+    for (job, node, dir, name) in links {
         // A file that was left out is on record under its first name.
         if !done[job] {
             continue;
         }
-        let source = dirs[jobs[job].dir].join(&jobs[job].name);
-        let dest = dirs[dir].join(name);
-        // Not every filesystem that a rescue lands on has hard links.
-        fs::hard_link(&source, &dest).or_else(|_| fs::copy(&source, &dest).map(drop))?;
-        report.hard_links += 1;
+        let job = &jobs[job];
+        let source = dirs[job.dir].join(&job.name);
+        // One name that the output directory will not take costs no other.
+        match link(&source, &dirs[dir].join(name)) {
+            Ok(()) => report.hard_links += 1,
+            Err(error) => {
+                let path = stream_path(index, node, job.stream);
+                let reason = SkipReason::Unwritable;
+                report.skip(path, Some(job.record), reason, error.to_string());
+            }
+        }
     }
     Ok(report)
+}
+
+/// Whether a file that is a reparse point of `kind` has its contents in its own stream all the
+/// same: a cloud file that is hydrated, or one under a tag that nothing here knows and that
+/// need not replace them. A link holds none, and what a WOF-compressed or deduplicated file
+/// keeps there is not what it reads as.
+fn holds_contents(file: &File, kind: &ReparseKind) -> bool {
+    let data = file.stream(AttrType::DATA, "").map(|data| &data.content);
+    let stored = match data {
+        Some(Content::Resident(data)) => !data.is_empty(),
+        Some(Content::NonResident(data)) => data.runs.iter().any(|run| run.lcn.is_some()),
+        None => false,
+    };
+    stored && matches!(kind, ReparseKind::Cloud | ReparseKind::Unknown)
 }
 
 /// The path of `node`, followed by the name of `stream` unless it is the unnamed one.
@@ -259,87 +329,172 @@ fn stream_path(index: &PathIndex, node: usize, stream: &Stream) -> String {
     if stream.name.units().is_empty() {
         path
     } else {
-        format!("{path}:{}", stream.name)
+        format!("{path}:{}", display(&stream.name))
     }
 }
 
-/// Copies `stream` into a new file at `dest` and returns the byte ranges that could not be
-/// read, which are none unless `skip_bad` allows for any.
-///
-/// The inner error leaves no file behind and costs only this one; the outer one is the
-/// output directory's, and ends the run.
-fn extract(
-    reader: &dyn BlockReader,
-    boot: &BootSector,
-    stream: &Stream,
-    dest: &Path,
-    skip_bad: bool,
-    buf: &mut [u8],
-) -> io::Result<Extracted> {
-    let out = match OpenOptions::new().write(true).create_new(true).open(dest) {
-        Ok(out) => out,
-        Err(error) => return Ok(Err((SkipReason::Unwritable, error.to_string()))),
+/// Gives the file at `source` the further name `dest`: a hard link, or a copy on a filesystem
+/// that has no hard links or will not take this many. Whatever lies at `dest` already is left
+/// alone, and is an error.
+fn link(source: &Path, dest: &Path) -> io::Result<()> {
+    let Err(error) = fs::hard_link(source, dest) else {
+        return Ok(());
     };
-    let give_up = |reason, detail| {
-        fs::remove_file(dest)?;
-        Ok(Err((reason, detail)))
-    };
-    // Whatever is not written below, holes and unreadable clusters alike, reads back as
-    // zeroes without taking up space.
-    if let Err(error) = out.set_len(stream.size()) {
-        return give_up(SkipReason::Unwritable, error.to_string());
+    let kind = error.kind();
+    if !matches!(
+        kind,
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::TooManyLinks
+    ) {
+        return Err(error);
     }
-    // One cluster at a time is as close as a retry gets to a bad sector.
-    let step = (boot.cluster_size as usize).min(buf.len());
-    let mut bad: Vec<Range<u64>> = Vec::new();
-    let mut copy = || {
-        for range in stored(stream, boot.cluster_size.into()) {
+    let mut from = fs::File::open(source)?;
+    let mut to = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    io::copy(&mut from, &mut to)
+        .map(drop)
+        // Half a copy is not the file that the name stands for.
+        .inspect_err(|_| drop(fs::remove_file(dest)))
+}
+
+/// One stream to copy out, and how.
+struct Source<'a> {
+    reader: &'a dyn BlockReader,
+    boot: &'a BootSector,
+    stream: &'a Stream,
+    skip_bad: bool,
+}
+
+impl Source<'_> {
+    /// Copies the stream into a new file at `dest` and returns the byte ranges that hold
+    /// zeroes for want of anything to read: those that no run maps, and with `skip_bad` those
+    /// that the device would not give up.
+    ///
+    /// The inner error leaves no file behind and costs only this one; the outer one is the
+    /// output directory's, and ends the run.
+    fn extract(&self, dest: &Path, buf: &mut [u8]) -> io::Result<Extracted> {
+        let out = match OpenOptions::new().write(true).create_new(true).open(dest) {
+            Ok(out) => out,
+            Err(error) => return Ok(Err((SkipReason::Unwritable, error.to_string()))),
+        };
+        let give_up = |reason, detail| {
+            fs::remove_file(dest)?;
+            Ok(Err((reason, detail)))
+        };
+        // Whatever is not written below, holes and unreadable clusters alike, reads back as
+        // zeroes without taking up space.
+        if let Err(error) = out.set_len(self.stream.size()) {
+            return give_up(SkipReason::Unwritable, error.to_string());
+        }
+        let (stored, unmapped) = layout(self.stream, self.boot.cluster_size.into());
+        let mut bad = Vec::new();
+        for range in stored {
             let mut offset = range.start;
             while offset < range.end {
                 let chunk = &mut buf[..(range.end - offset).min(CHUNK as u64) as usize];
-                match read_stream_range(reader, boot, stream, offset, chunk) {
-                    Ok(_) => out.write_all_at(chunk, offset)?,
-                    Err(Error::Io { .. }) if skip_bad => {
-                        for (piece, at) in chunk.chunks_mut(step).zip((offset..).step_by(step)) {
-                            match read_stream_range(reader, boot, stream, at, piece) {
-                                Ok(_) => out.write_all_at(piece, at)?,
-                                Err(Error::Io { .. }) => {
-                                    let end = at + piece.len() as u64;
-                                    match bad.last_mut() {
-                                        Some(last) if last.end == at => last.end = end,
-                                        _ => bad.push(at..end),
-                                    }
-                                }
-                                Err(error) => return Ok(Err(error)),
-                            }
-                        }
-                    }
-                    Err(error) => return Ok(Err(error)),
+                if let Err(error) = self.copy(&out, offset, chunk, &mut bad)? {
+                    return give_up(SkipReason::Unreadable, error.to_string());
                 }
                 offset += chunk.len() as u64;
             }
         }
-        Ok::<_, io::Error>(Ok(()))
-    };
-    match copy()? {
-        Ok(()) => Ok(Ok(bad)),
-        Err(error) => give_up(SkipReason::Unreadable, error.to_string()),
+        // Bytes that the stream counts as written, in clusters that nothing says where to
+        // find, are as lost as those on a bad sector.
+        if !unmapped.is_empty() {
+            mark(&mut bad, unmapped);
+        }
+        Ok(Ok(bad))
+    }
+
+    /// Copies as much of the stream from byte `offset` on as `chunk` takes. With `skip_bad`,
+    /// what the device fails to read is read again in the smaller pieces that tell where the
+    /// failure lies, and what still cannot be read then is added to `bad` instead.
+    fn copy(
+        &self,
+        out: &fs::File,
+        offset: u64,
+        chunk: &mut [u8],
+        bad: &mut Vec<Range<u64>>,
+    ) -> io::Result<Result<(), Error>> {
+        match read_stream_range(self.reader, self.boot, self.stream, offset, chunk) {
+            Ok(_) => out.write_all_at(chunk, offset)?,
+            Err(Error::Io { .. }) if self.skip_bad => match self.step(offset, chunk.len()) {
+                Some(step) => {
+                    for (piece, at) in chunk.chunks_mut(step).zip((offset..).step_by(step)) {
+                        if let Err(error) = self.copy(out, at, piece, bad)? {
+                            return Ok(Err(error));
+                        }
+                    }
+                }
+                // The same read would only fail the same way.
+                None => mark(bad, offset..offset + chunk.len() as u64),
+            },
+            Err(error) => return Ok(Err(error)),
+        }
+        Ok(Ok(()))
+    }
+
+    /// The size of the pieces in which to retry a read of `len` bytes at byte `offset` that
+    /// failed, or `None` if anything smaller would have to read the same clusters.
+    fn step(&self, offset: u64, len: usize) -> Option<usize> {
+        let cluster = self.boot.cluster_size as usize;
+        let step = match &self.stream.content {
+            // A compression unit decodes as a whole, so that any part of it takes all of it
+            // to read. Only one that is stored as it is comes a cluster at a time.
+            Content::NonResident(data) if self.stream.compressed => {
+                let unit = COMPRESSION_UNIT as usize * cluster;
+                if len > unit {
+                    unit
+                } else if is_verbatim(data, offset / cluster as u64) {
+                    cluster
+                } else {
+                    return None;
+                }
+            }
+            // One cluster at a time is as close as a retry gets to a bad sector.
+            _ => cluster,
+        };
+        (len > step).then_some(step)
     }
 }
 
-/// The byte ranges of `stream` that clusters or the MFT back. Everything else, holes and
-/// whatever lies past the valid data, reads as zeroes and need not be read at all, which keeps
-/// the work in proportion to what a sparse file stores rather than to its size.
-fn stored(stream: &Stream, cluster: u64) -> Vec<Range<u64>> {
+/// Whether the compression unit that holds cluster `vcn` is stored as it is, which shows in
+/// its runs: none of them is a hole.
+fn is_verbatim(data: &NonResident, vcn: u64) -> bool {
+    let unit = vcn - vcn % COMPRESSION_UNIT..vcn - vcn % COMPRESSION_UNIT + COMPRESSION_UNIT;
+    let from = data
+        .runs
+        .partition_point(|run| run.vcn + run.clusters <= unit.start);
+    let mut within = data.runs[from..]
+        .iter()
+        .take_while(|run| run.vcn < unit.end);
+    within.all(|run| run.lcn.is_some())
+}
+
+/// Adds `range` to `bad`, whose ranges are in ascending order and stay apart.
+fn mark(bad: &mut Vec<Range<u64>>, range: Range<u64>) {
+    match bad.last_mut() {
+        Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+        _ => bad.push(range),
+    }
+}
+
+/// The byte ranges of `stream` that clusters or the MFT back, and the range at the end of its
+/// valid data that no run maps at all, which is empty unless the runs were cut short.
+///
+/// Everything else, holes and whatever lies past the valid data, reads as zeroes and need not
+/// be read at all, which keeps the work in proportion to what a sparse file stores rather than
+/// to its size.
+fn layout(stream: &Stream, cluster: u64) -> (Vec<Range<u64>>, Range<u64>) {
     let mut ranges: Vec<Range<u64>> = Vec::new();
     let data = match &stream.content {
         Content::Resident(data) => {
             ranges.push(0..data.len() as u64);
-            return ranges;
+            return (ranges, 0..0);
         }
         Content::NonResident(data) => data,
     };
     let valid = data.data_size.min(data.initialized_size);
+    // A hole is a run like any other. What lies behind the last run is not in the stream.
+    let mapped = valid.min(data.clusters().saturating_mul(cluster));
     // A compression unit decodes as a whole from the clusters that lead it.
     let unit = if stream.compressed {
         COMPRESSION_UNIT
@@ -347,17 +502,17 @@ fn stored(stream: &Stream, cluster: u64) -> Vec<Range<u64>> {
         1
     };
     for run in data.runs.iter().filter(|run| run.lcn.is_some()) {
-        let bytes = |vcn: u64| vcn.saturating_mul(cluster).min(valid);
+        let bytes = |vcn: u64| vcn.saturating_mul(cluster).min(mapped);
         let start = bytes(run.vcn - run.vcn % unit);
         let end = (run.vcn + run.clusters).checked_next_multiple_of(unit);
         let end = bytes(end.unwrap_or(u64::MAX));
         match ranges.last_mut() {
-            Some(last) if last.end >= start => last.end = end,
+            Some(last) if last.end >= start => last.end = last.end.max(end),
             _ if start < end => ranges.push(start..end),
             _ => {}
         }
     }
-    ranges
+    (ranges, mapped..valid)
 }
 
 /// Turns `name` into a path component that is safe to create and that the directory does not
@@ -395,4 +550,25 @@ fn unique(taken: &mut HashMap<String, u64>, name: &str) -> String {
     }
     taken.insert(name, copies);
     candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_further_name_never_replaces_what_is_there() {
+        let dir = std::env::temp_dir().join(format!("fst-link-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (source, taken) = (dir.join("source"), dir.join("taken"));
+        fs::write(&source, "linked").unwrap();
+        fs::write(&taken, "salvaged").unwrap();
+
+        let refused = link(&source, &taken).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"salvaged");
+        link(&source, &dir.join("free")).unwrap();
+        assert_eq!(fs::read(dir.join("free")).unwrap(), b"linked");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -884,6 +884,10 @@ fn classifies_logfile_restart_pages() {
         Some(LogFileState::Dirty)
     );
     assert_eq!(failing(fresh()), None);
+    // A first page that is neither a restart page nor erased settles it without reading on.
+    let mut garbled = fresh();
+    garbled.0[logfile] = 0;
+    assert_eq!(failing(garbled), Some(LogFileState::Corrupt));
 
     // Tearing that page does not make the older, clean one authoritative: what the newer one
     // recorded is lost, and nothing here replays the journal to find out.
@@ -1531,7 +1535,8 @@ fn falls_back_on_the_mirror_for_an_unusable_record_0() {
             torn.diagnostics[..],
             [
                 Diagnostic::MftFromMirror {
-                    error: Error::MftBootstrap(_)
+                    record: 0,
+                    error: Some(Error::MftBootstrap(_))
                 },
                 Diagnostic::DamagedRecord { record: 0, .. },
                 Diagnostic::MftMirrorMismatch { record: 0 }
@@ -1555,7 +1560,8 @@ fn falls_back_on_the_mirror_for_an_unusable_record_0() {
             unreadable.diagnostics[..],
             [
                 Diagnostic::MftFromMirror {
-                    error: Error::Io { .. }
+                    record: 0,
+                    error: Some(Error::Io { .. })
                 },
                 Diagnostic::UnreadableRecord { record: 0, .. },
                 Diagnostic::MftMirrorUnreadable { record: 0, .. }
@@ -1565,6 +1571,61 @@ fn falls_back_on_the_mirror_for_an_unusable_record_0() {
         unreadable.diagnostics
     );
     rescued(&unreadable);
+
+    // Sound but for a $DATA flagged sparse, which no $MFT is: the record stays as the volume
+    // holds it, and the copy only locates the others.
+    let mut volume = fresh();
+    let data = attribute_offset(&volume, record, 0x80);
+    volume.0[data + 13] |= 0x80;
+    let misleading = open(&volume);
+    assert!(
+        matches!(
+            misleading.diagnostics[..],
+            [
+                Diagnostic::MftFromMirror {
+                    record: 0,
+                    error: Some(Error::MftBootstrap(_))
+                },
+                Diagnostic::MftMirrorMismatch { record: 0 }
+            ]
+        ),
+        "{:?}",
+        misleading.diagnostics
+    );
+    rescued(&misleading);
+    let mft = misleading.file(0).unwrap();
+    assert!(mft.stream(AttrType::DATA, "").unwrap().sparse);
+}
+
+#[test]
+fn restores_a_lost_system_record_from_the_mirror() {
+    let mut volume = fresh();
+    let clean = open(&volume);
+    // $Volume, torn.
+    volume.0[record_offset(&clean, 3) + 510] ^= 0xFF;
+    let restored = open(&volume);
+    assert!(
+        matches!(
+            restored.diagnostics[..],
+            [
+                Diagnostic::DamagedRecord { record: 3, .. },
+                Diagnostic::MftFromMirror {
+                    record: 3,
+                    error: None
+                },
+                Diagnostic::MftMirrorMismatch { record: 3 }
+            ]
+        ),
+        "{:?}",
+        restored.diagnostics
+    );
+    assert_eq!(restored.files.len(), clean.files.len());
+    assert_eq!(restored.volume_info, clean.volume_info);
+    assert_eq!(restored.volume_name.unwrap().to_string(), LABEL);
+
+    // A copy that is torn as well stands in for nothing.
+    volume.0[clean.boot.mft_mirr_lcn as usize * CLUSTER + 3 * RECORD + 510] ^= 0xFF;
+    assert!(open(&volume).file(3).is_none());
 }
 
 #[test]

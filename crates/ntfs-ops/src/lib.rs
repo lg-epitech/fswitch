@@ -13,7 +13,9 @@ mod salvage;
 pub use audit::{AuditReport, Claimant, Feature, Finding, Issue, Severity, Summary, audit};
 pub use path::{LOST_FOUND, Node, PathIndex};
 pub use query::{
-    DuEntry, FindEntry, FindFilter, InspectTarget, Inspection, Kind, NameInfo, ReparseInfo,
-    RunInfo, StreamInfo, VolumeInfo, WslInfo, du, find, info, inspect,
+    DuEntry, FileTime, FindEntry, FindFilter, InspectTarget, Inspection, InvalidTime, Kind,
+    NameInfo, ReparseInfo, RunInfo, StreamInfo, VolumeInfo, WslInfo, du, find, info, inspect,
 };
-pub use salvage::{BadRange, SalvageOptions, SalvageReport, SkipReason, Skipped, salvage};
+pub use salvage::{
+    BadRange, Reparsed, SalvageOptions, SalvageReport, SkipReason, Skipped, salvage,
+};

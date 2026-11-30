@@ -1,9 +1,10 @@
 //! The commands as NTFS answers them.
 
+use std::cell::LazyCell;
 use std::error::Error;
 use std::io::{self, Write};
 
-use ntfs_core::{BlockReader, VolumeModel};
+use ntfs_core::{BlockReader, BootError, Error as NtfsError, VolumeModel};
 use ntfs_ops::{
     AuditReport, DuEntry, FindFilter, Inspection, Kind, PathIndex, SalvageOptions, SalvageReport,
     Severity, SkipReason, VolumeInfo,
@@ -17,9 +18,21 @@ pub(crate) fn run(
     command: &Command,
     out: &mut impl Write,
 ) -> Result<u8, Box<dyn Error>> {
-    let model = VolumeModel::open(reader)?;
-    let index = PathIndex::build(&model);
-    let json = command.source().json;
+    let source = command.source();
+    let model = match VolumeModel::open(reader) {
+        Ok(model) => model,
+        // To an audit, a volume too damaged to open is a finding and not a refusal.
+        Err(error @ (NtfsError::MftBootstrap(_) | NtfsError::Boot(BootError::Invalid { .. })))
+            if matches!(command, Command::Audit(_)) =>
+        {
+            eprintln!("fst: {}: {error}", source.device.display());
+            return Ok(CORRUPTION);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // Built for the commands that go by path, which `info` does not.
+    let index = LazyCell::new(|| PathIndex::build(&model));
+    let json = source.json;
     // Only `info` and `audit` say that something is wrong; the other answers are just not
     // to be taken for complete.
     let damage = model.diagnostics.len();
@@ -56,6 +69,8 @@ pub(crate) fn run(
             min_size,
             max_size,
             kind,
+            modified_after,
+            modified_before,
             ..
         } => {
             let filter = FindFilter {
@@ -68,6 +83,8 @@ pub(crate) fn run(
                     EntryType::File => Kind::File,
                     EntryType::Dir => Kind::Directory,
                 }),
+                modified_after: *modified_after,
+                modified_before: *modified_before,
             };
             for entry in ntfs_ops::find(&model, &index, &filter) {
                 if json {
@@ -263,6 +280,9 @@ fn print_inspection(out: &mut impl Write, file: &Inspection) -> io::Result<()> {
         file.sequence,
         count(file.hard_links.into(), "hard link")
     )?;
+    if let Some(offset) = file.offset {
+        writeln!(out, "  offset      byte {offset}")?;
+    }
     for path in &file.paths {
         writeln!(out, "  path        {path}")?;
     }
@@ -355,6 +375,13 @@ fn print_salvage(out: &mut impl Write, report: &SalvageReport) -> io::Result<()>
             out,
             "skipped     {}: {reason} {}",
             skipped.path, skipped.detail
+        )?;
+    }
+    for reparsed in &report.reparse_points {
+        writeln!(
+            out,
+            "reparse     {}: extracted as it is stored, {}",
+            reparsed.path, reparsed.detail
         )?;
     }
     for bad in &report.bad_ranges {

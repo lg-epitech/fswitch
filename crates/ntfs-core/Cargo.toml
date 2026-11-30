@@ -1,6 +1,8 @@
 [package]
 name = "ntfs-core"
 description = "Tolerant, streaming, read-only NTFS engine"
+keywords = ["ntfs", "filesystem", "parser", "forensics", "read-only"]
+categories = ["filesystem", "parser-implementations"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
