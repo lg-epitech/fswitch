@@ -24,6 +24,8 @@ const GPT_SIGNATURE: &[u8] = b"EFI PART";
 const GPT_HEADER: usize = 92;
 /// More than any GPT has of partition entries, which is 16 KiB by default.
 const MAX_ENTRIES: u64 = 1 << 20;
+/// The sizes that a sector has: no fewer bytes than an MBR, and no more than any disk has.
+const SECTOR_SIZES: std::ops::RangeInclusive<u64> = 512..=1 << 16;
 /// The type that the MBR of a disk with a GPT gives the one partition that it has.
 const PROTECTIVE_MBR: u8 = 0xEE;
 /// The types of partitions that the firmware boots from, or that Windows recovers itself
@@ -262,6 +264,10 @@ fn find(
         .checked_sub(1)
         .ok_or("partitions are counted from 1")? as usize;
     let elsewhere = || format!("partition {index} does not start at byte {start}");
+    // A table counts in sectors, and one that is read by another size of them is another.
+    if !(SECTOR_SIZES.contains(&sector_size) && sector_size.is_power_of_two()) {
+        return Err(format!("no disk has sectors of {sector_size} bytes"));
+    }
     let first = read(disk, 0, sector_size as usize * 2)?;
     let (mbr, second) = first.split_at(sector_size as usize);
     if second.starts_with(GPT_SIGNATURE) {
@@ -370,6 +376,18 @@ pub fn retype(
         && primary.header[80..88] == backup.header[80..88];
     if !paired {
         return Err("the two copies of the GPT are not copies of one table".into());
+    }
+    // One copy stays whole while the other is written, which takes the two to lie apart:
+    // the header and the entries of each where nothing of the other is, so that no write
+    // to the one changes what the checksums of the other are of.
+    let header = |gpt: &Gpt| gpt.at..gpt.at.saturating_add(sector_size);
+    let entries =
+        |gpt: &Gpt| gpt.entries_at..gpt.entries_at.saturating_add(gpt.entries.len() as u64);
+    let mut parts = [&primary, &backup].map(|gpt| [header(gpt), entries(gpt)]);
+    let parts = parts.as_flattened_mut();
+    parts.sort_by_key(|part| part.start);
+    if parts.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err("the two copies of the GPT overlap on the disk".into());
     }
     let cut_short = |gpt: &Gpt| {
         between.is_some_and(|types| types.contains(&PartitionType::Gpt(gpt.kind(entry))))
@@ -536,6 +554,45 @@ mod tests {
             refused.unwrap_err(),
             "the GPT has no backup copy but itself"
         );
+    }
+
+    #[test]
+    fn gpt_whose_copies_share_their_entries_is_left_alone() {
+        let path = disk("shared", "gpt", WINDOWS);
+        let mut image = MemReader(std::fs::read(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        // The backup header, which is the last sector, has its entries where the primary
+        // one has them, and a checksum that says so. Both copies pass every checksum, and
+        // agree. A write to the entries of the one is a write to those of the other, and
+        // stopped before either header is written, it leaves neither copy whole.
+        let last = image.0.len() - 512;
+        image.0.copy_within(512 + 72..512 + 80, last + 72);
+        image.0[last + 16..last + 20].fill(0);
+        let checksum = crc32(&image.0[last..last + 92]);
+        image.0[last + 16..last + 20].copy_from_slice(&checksum.to_le_bytes());
+        let kind = partition_type(&image, 512, 2, SECOND).unwrap().unwrap();
+        assert_eq!(kind.to_string(), WINDOWS);
+        let refused = retype(&image, 512, 2, SECOND, None, PartitionType::linux);
+        assert_eq!(
+            refused.unwrap_err(),
+            "the two copies of the GPT overlap on the disk"
+        );
+    }
+
+    #[test]
+    fn table_is_read_by_no_size_of_sector_that_no_disk_has() {
+        let path = disk("sectors", "dos", "7");
+        let image = MemReader(std::fs::read(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(partition_type(&image, 512, 2, SECOND).is_ok());
+        // Fewer bytes than an MBR has, no power of two, or more than the disk.
+        for sector_size in [0, 1, 256, 511, 768, 1 << 17, u64::MAX] {
+            let why = format!("no disk has sectors of {sector_size} bytes");
+            let read = partition_type(&image, sector_size, 2, SECOND);
+            assert_eq!(read.unwrap_err(), why);
+            let refused = retype(&image, sector_size, 2, SECOND, None, PartitionType::linux);
+            assert_eq!(refused.unwrap_err(), why);
+        }
     }
 
     #[test]

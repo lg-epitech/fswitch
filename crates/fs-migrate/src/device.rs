@@ -159,20 +159,58 @@ fn sysfs(device: DevNo) -> PathBuf {
 }
 
 /// The partition that the block device at `path` is, unless it is something else: a whole
-/// disk, a loop device, a logical volume.
-pub(crate) fn partition(path: &Path) -> Option<Partition> {
-    let node = fs::canonicalize(sysfs(block_device(path)?)).ok()?;
-    let number = |file: &Path| fs::read_to_string(file).ok()?.trim().parse::<u64>().ok();
-    let disk = node.parent()?;
-    // sysfs has `!` where the name of a device has a slash.
-    let name = disk.file_name()?.to_str()?.replace('!', "/");
-    Some(Partition {
-        disk: Path::new("/dev").join(name),
-        number: number(&node.join("partition"))? as u32,
-        // Counted in units of 512 bytes, whatever the size of a sector.
-        start: number(&node.join("start"))? * 512,
+/// disk, a loop device, a logical volume, or no block device at all.
+///
+/// A block device that sysfs does not say that of is an error, and not taken for a device
+/// that is no partition: its partition table may give it a type all the same, which then
+/// nothing has looked at.
+pub(crate) fn partition(path: &Path) -> io::Result<Option<Partition>> {
+    match block_device(path) {
+        Some(device) => partition_at(&sysfs(device)),
+        None => Ok(None),
+    }
+}
+
+/// The partition that the block device is whose directory in sysfs `link` leads to, unless
+/// it is something else: only the directory of a partition has a file `partition`. Whatever
+/// else is asked of sysfs is there for every partition, and an error if it is not.
+fn partition_at(link: &Path) -> io::Result<Option<Partition>> {
+    fn unsaid(file: &Path, why: impl fmt::Display) -> io::Error {
+        let file = file.display();
+        io::Error::other(format!(
+            "sysfs does not say what the volume is: {file}: {why}"
+        ))
+    }
+    let node = fs::canonicalize(link).map_err(|error| unsaid(link, error))?;
+    let number = |file: &Path| {
+        let read = fs::read_to_string(file).map_err(|error| unsaid(file, error))?;
+        let number = read.trim().parse::<u64>();
+        number.map_err(|error| unsaid(file, error))
+    };
+    let partition = node.join("partition");
+    match fs::metadata(&partition) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unsaid(&partition, error)),
+    }
+    let disk = node
+        .parent()
+        .and_then(|disk| Some((disk, disk.file_name()?.to_str()?)));
+    let (disk, name) = disk.ok_or_else(|| unsaid(&node, "it is in the directory of no disk"))?;
+    let index = u32::try_from(number(&partition)?).map_err(|error| unsaid(&partition, error))?;
+    // Counted in units of 512 bytes, whatever the size of a sector.
+    let start = node.join("start");
+    let sectors = number(&start)?;
+    let start = sectors
+        .checked_mul(512)
+        .ok_or_else(|| unsaid(&start, "no place on a disk"))?;
+    Ok(Some(Partition {
+        // sysfs has `!` where the name of a device has a slash.
+        disk: Path::new("/dev").join(name.replace('!', "/")),
+        number: index,
+        start,
         sector_size: number(&disk.join("queue/logical_block_size"))?,
-    })
+    }))
 }
 
 /// Adds the names of the whole disks that the device at the sysfs directory `node` lies on,
@@ -447,9 +485,73 @@ impl fmt::Debug for CommitShield<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
 
-    use super::{Mount, devno, mounts};
+    use super::{Mount, devno, mounts, partition_at};
+
+    #[test]
+    fn partition_is_what_sysfs_says_in_full_or_an_error() {
+        // What sysfs has of a disk with one partition, and of a disk whose name has a slash.
+        let sys = std::env::current_exe().unwrap().with_extension("sysfs");
+        let _ = fs::remove_dir_all(&sys);
+        let (disk, other) = (sys.join("block/sda"), sys.join("block/cciss!c0d0"));
+        for (disk, partition) in [(&disk, "sda2"), (&other, "cciss!c0d0p1")] {
+            fs::create_dir_all(disk.join("queue")).unwrap();
+            fs::create_dir_all(disk.join(partition)).unwrap();
+            fs::write(disk.join("queue/logical_block_size"), "4096\n").unwrap();
+            fs::write(disk.join(partition).join("partition"), "2\n").unwrap();
+            fs::write(disk.join(partition).join("start"), "2048\n").unwrap();
+        }
+        fs::create_dir(sys.join("dev")).unwrap();
+        let link = |device: &str, node: &str| {
+            let link = sys.join("dev").join(device);
+            symlink(Path::new("../block").join(node), &link).unwrap();
+            link
+        };
+        let whole = link("8:0", "sda");
+        let part = link("8:2", "sda/sda2");
+        let slashed = link("104:1", "cciss!c0d0/cciss!c0d0p1");
+        let gone = link("8:9", "sda/sda9");
+
+        // A whole disk is no partition, and that is no error.
+        assert!(partition_at(&whole).unwrap().is_none());
+        let found = partition_at(&part).unwrap().unwrap();
+        assert_eq!(found.disk, Path::new("/dev/sda"));
+        let numbers = (found.number, found.start, found.sector_size);
+        assert_eq!(numbers, (2, 2048 * 512, 4096));
+        let found = partition_at(&slashed).unwrap().unwrap();
+        assert_eq!(found.disk, Path::new("/dev/cciss/c0d0"));
+
+        // A device that sysfs has nothing of is not known to be no partition, and neither
+        // is a partition one to go on with whose place or disk sysfs does not say.
+        assert!(partition_at(&gone).is_err());
+        let files = [
+            disk.join("sda2/start"),
+            disk.join("sda2/partition"),
+            disk.join("queue/logical_block_size"),
+        ];
+        for file in files {
+            let said = fs::read(&file).unwrap();
+            for unsaid in ["", "soon\n", "-1\n"] {
+                fs::write(&file, unsaid).unwrap();
+                let refused = partition_at(&part).unwrap_err().to_string();
+                assert!(refused.contains(file.to_str().unwrap()), "{refused}");
+            }
+            // Only the file that says that it is a partition may be missing, and says by
+            // that that it is none.
+            fs::remove_file(&file).unwrap();
+            let missing = partition_at(&part);
+            match file.ends_with("partition") {
+                true => assert!(missing.unwrap().is_none()),
+                false => assert!(missing.is_err(), "{}", file.display()),
+            }
+            fs::write(&file, said).unwrap();
+        }
+        assert!(partition_at(&part).unwrap().is_some());
+        fs::remove_dir_all(&sys).unwrap();
+    }
 
     #[test]
     fn mountinfo_gives_up_devices_mount_points_and_sources() {

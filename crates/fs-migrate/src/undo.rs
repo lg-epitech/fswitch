@@ -48,6 +48,8 @@ const DISK: Range<usize> = 0xE0..0x120;
 /// Where the runs of the copy on the volume are listed, 16 bytes each, to the end of the
 /// first block.
 const RUNS: usize = 0x200;
+/// What the superblock of an ext4 filesystem has 0x38 bytes in.
+const EXT4_MAGIC: u16 = 0xEF53;
 
 /// How far the conversion that a record is of has got. A state that comes later here is
 /// further along: where the copies of a record differ, it is the one that counts.
@@ -338,17 +340,28 @@ impl UndoRecord {
     ///
     /// A rollback writes the old header over a superblock that whoever mounted the
     /// filesystem has written anew, and is as the commit left it no longer: where it stops,
-    /// the two sectors of the superblock may hold anything. That the volume is the one that
-    /// the old header was taken from is then for the fingerprint of NTFS to tell, which a
-    /// rollback that is taken up again holds it to.
+    /// the two sectors of the superblock may hold what neither header does. The first of
+    /// them still says whose superblock it is, by the magic number and the UUID of the
+    /// filesystem that the commit made: every other ext4 filesystem has zeroes around its
+    /// superblock as this one does, and is not explained by them. The second holds nothing
+    /// to tell it by, and may hold anything. That the volume is the one that the old header
+    /// was taken from is then for the fingerprint of NTFS to tell, which a rollback that is
+    /// taken up again holds it to.
     pub(crate) fn explains(&self, block0: &[u8; BLOCK]) -> bool {
         let (old, new) = (&self.old_header[..BLOCK], &self.new_header[..BLOCK]);
         let sectors = [&block0[..], old, new].map(|block| block.as_chunks::<SECTOR>().0.iter());
         let [found, old, new] = sectors;
-        let rewritten = |sector| self.state == UndoState::RollingBack && [2, 3].contains(&sector);
+        let rewritten = |sector, found: &[u8; SECTOR]| {
+            self.state == UndoState::RollingBack
+                && (sector == 3
+                    || (sector == 2
+                        && found[0x38..0x3A] == EXT4_MAGIC.to_le_bytes()
+                        && found[0x68..0x78] == self.ext4_uuid))
+        };
         let mut torn = (0..).zip(found.zip(old.zip(new)));
-        let explained =
-            |(sector, (found, (old, new)))| found == old || found == new || rewritten(sector);
+        let explained = |(sector, (found, (old, new)))| {
+            found == old || found == new || rewritten(sector, found)
+        };
         self.is_committed(block0) || torn.all(explained)
     }
 
@@ -377,7 +390,7 @@ impl UndoRecord {
 
     /// Whether the copy on the volume lies where NTFS has nothing, once the old header is
     /// back: that is where staging put it, and where the contents of no file are.
-    fn in_free_space(&self, volume: &dyn BlockReader) -> io::Result<bool> {
+    pub(crate) fn in_free_space(&self, volume: &dyn BlockReader) -> io::Result<bool> {
         let ntfs = self.ntfs(volume);
         let allocated = match VolumeModel::open(&ntfs) {
             Ok(model) => ext4_plan::ntfs_allocated(&model),
@@ -433,10 +446,36 @@ impl UndoRecord {
     /// file that is made may get it.
     fn through(volume: &dyn BlockReader, group: u64) -> io::Result<Self> {
         let fs = Ext4::open(volume, group)?;
+        if fs.has_journal {
+            return Err(invalid(
+                "a filesystem with a journal is on probation no more",
+            ));
+        }
+        Self::kept_in(volume, &fs)
+    }
+
+    /// Reads the copy on a volume that finalizing gave its journal and then stopped on,
+    /// before `/.fst/undo` went: the record that says so of itself, as nothing but
+    /// finalizing leaves it there. `InvalidData` if there is no such copy.
+    ///
+    /// This is for finalizing alone to take itself up again by. Whatever goes back or
+    /// settles a commit goes [`through`](Self::through) a filesystem without a journal.
+    pub(crate) fn left_finalizing(volume: &dyn BlockReader) -> io::Result<Self> {
+        let fs = Ext4::open(volume, 0)?;
+        let record = Self::kept_in(volume, &fs)?;
+        if !fs.has_journal || record.state != UndoState::Finalizing {
+            return Err(invalid("no undo record of a finalization that stopped"));
+        }
+        Ok(record)
+    }
+
+    /// Reads the record that `/.fst/undo` holds in `fs`, which is on `volume`, by all that
+    /// [`through`](Self::through) asks of it but for what `fs` is.
+    fn kept_in(volume: &dyn BlockReader, fs: &Ext4<'_>) -> io::Result<Self> {
         let undo = fs.inode(UNDO_INO)?;
         let named = fs.lookup(ROOT_INO, ".fst")? == Some(FST_INO)
             && fs.lookup(FST_INO, "undo")? == Some(UNDO_INO);
-        if fs.has_journal || !named || !(fs.allocated(UNDO_INO)? && undo.is_sealed()) {
+        if !named || !(fs.allocated(UNDO_INO)? && undo.is_sealed()) {
             return Err(invalid("/.fst/undo is no file that is sealed"));
         }
         let extents = fs.extents(&undo)?;
@@ -708,6 +747,48 @@ mod tests {
             old_header: header.clone(),
             new_header: header,
         }
+    }
+
+    #[test]
+    fn rollback_under_way_explains_no_superblock_but_that_of_its_own_filesystem() {
+        // The header of NTFS, and that of ext4: zeroes around a superblock.
+        let superblock = |uuid: [u8; 16], mounts: u8| {
+            let mut block = [0; BLOCK];
+            put(&mut block, 1024 + 0x34, [mounts]);
+            put(&mut block, 1024 + 0x38, EXT4_MAGIC.to_le_bytes());
+            put(&mut block, 1024 + 0x68, uuid);
+            block[1024 + SECTOR..2048].fill(mounts);
+            block
+        };
+        let mut rolling = record(1, 2, vec![2..4, 4..8]);
+        rolling.state = UndoState::RollingBack;
+        rolling.old_header[..BLOCK].fill(0x4E);
+        rolling.new_header[..BLOCK].copy_from_slice(&superblock(rolling.ext4_uuid, 0));
+
+        // Its own volume, mounted on probation since the commit, with the old header written
+        // over some sectors of block 0 and not over others: neither sector of the
+        // superblock is what either header has there.
+        let mut torn = superblock(rolling.ext4_uuid, 7);
+        for sector in [0, 5] {
+            torn[sector * SECTOR..][..SECTOR].fill(0x4E);
+        }
+        assert!(rolling.explains(&torn));
+        torn[2 * SECTOR..3 * SECTOR].fill(0x4E);
+        assert!(rolling.explains(&torn));
+        // Another ext4 filesystem is all zeroes around its superblock too, and is another
+        // for all that. So is whatever has no superblock there.
+        let other = superblock([9; 16], 7);
+        assert!(!rolling.explains(&other));
+        let mut none = other;
+        none[2 * SECTOR + 0x38..][..2].fill(0);
+        none[2 * SECTOR + 0x68..][..16].copy_from_slice(&rolling.ext4_uuid);
+        assert!(!rolling.explains(&none));
+        // And no superblock that was written anew is explained before a rollback began.
+        let committed = UndoRecord {
+            state: UndoState::Committed,
+            ..rolling
+        };
+        assert!(!committed.explains(&superblock(committed.ext4_uuid, 7)));
     }
 
     #[test]

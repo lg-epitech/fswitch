@@ -24,8 +24,8 @@ use fs_migrate::{
 use ntfs_core::{AttrType, BlockReader, FileReader, MemReader};
 use ntfs_ops::{PathIndex, audit};
 use testkit::{
-    CLUSTER, first_run, format, named, non_resident, ntfscp, open, pattern, populated, resident,
-    rewrite, symlink, tool,
+    CLUSTER, first_run, format, mark, named, non_resident, ntfscp, open, pattern, populated,
+    resident, rewrite, symlink, tool,
 };
 
 const BLOCK: usize = BLOCK_SIZE as usize;
@@ -715,6 +715,70 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
     assert_reads(&image, &files);
     let root = String::from_utf8(debugfs(&image, "ls -p /")).unwrap();
     assert!(!root.contains("/.fst/") && !undo.exists(), "{root}");
+}
+
+#[test]
+fn record_on_a_volume_that_ntfs_has_changed_since_is_not_written_to() {
+    let (image, undo) = places("reallocated");
+    fixture(&image);
+    let original = MemReader(fs::read(&image).unwrap());
+    let ntfs = Ntfs::of(&original);
+    let device = OsDevice::open(&image).unwrap();
+    migrate_run(&device, &image, &options(&undo)).unwrap();
+    drop(device);
+    let first = UndoRecord::parse(&fs::read(&undo).unwrap()).unwrap();
+    let first = first.location[0].start;
+    let holds_record = |volume: &[u8]| volume[first as usize * BLOCK..].starts_with(b"FSTUNDO1");
+
+    // The disk goes as a rollback has put the old header back, with the record still to
+    // retire: the volume is NTFS again, and both copies of the record say that a rollback
+    // is under way.
+    let dying = Dying {
+        device: OsDevice::open(&image).unwrap(),
+        left: AtomicUsize::new(4),
+    };
+    let stopped = migrate_rollback(&dying, &image, host(Some(&undo)));
+    let retiring = matches!(
+        stopped,
+        Err(MigrateError::Interrupted {
+            step: "retiring the undo record",
+            ..
+        })
+    );
+    assert!(retiring, "{stopped:?}");
+    drop(dying);
+    let restored = MemReader(fs::read(&image).unwrap());
+    ntfs.assert_restored(&restored, &original);
+    let stale = fs::read(&undo).unwrap();
+    let state = UndoRecord::parse(&stale).unwrap().state;
+    assert_eq!(state, UndoState::RollingBack);
+    assert!(holds_record(&restored.0));
+
+    // Nothing kept the volume from being mounted, and NTFS has given the block that the
+    // record begins in to a file since, which has yet to write to it. The file on the host
+    // is as stale as the record is, and neither is a reason to write zeroes into a block
+    // that is NTFS's.
+    let mut taken = MemReader(restored.0.clone());
+    mark(&mut taken, &open(&restored), first..first + 1, true);
+    fs::write(&image, &taken.0).unwrap();
+    let device = OsDevice::open(&image).unwrap();
+    for direction in [Direction::Auto, Direction::Rollback] {
+        let refused = migrate_recover(&device, &image, host(Some(&undo)), direction);
+        let Err(MigrateError::Refused(why)) = refused else {
+            panic!("{refused:?}")
+        };
+        assert!(why.contains("nothing is written"), "{why}");
+        assert!(fs::read(&image).unwrap() == taken.0);
+        assert!(fs::read(&undo).unwrap() == stale);
+    }
+
+    // On the volume that the rollback left, the record is retired, and the file with it.
+    fs::write(&image, &restored.0).unwrap();
+    let report = migrate_recover(&device, &image, host(Some(&undo)), Direction::Auto).unwrap();
+    assert_eq!(report.outcome, Outcome::RolledBack);
+    let settled = MemReader(fs::read(&image).unwrap());
+    ntfs.assert_restored(&settled, &original);
+    assert!(!holds_record(&settled.0) && !undo.exists());
 }
 
 #[test]

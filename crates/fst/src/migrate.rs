@@ -54,7 +54,13 @@ pub(crate) fn run(step: &Migrate, out: &mut impl Write) -> Result<u8, Box<dyn Er
             } else {
                 print_finalized(out, &report)?;
             }
-            return Ok(OK);
+            // A warning here is of a file on the host: one that was of no use, or one that
+            // is spent and could not be removed.
+            return Ok(if report.warnings.is_empty() {
+                OK
+            } else {
+                WARNINGS
+            });
         }
     };
     if volume.json {
