@@ -1,8 +1,9 @@
 //! The `fst` binary from the outside: what it prints and what it exits with.
 
-use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::{env, fs};
 
 use ntfs_core::{AttrType, MemReader};
 use serde_json::Value;
@@ -618,8 +619,47 @@ fn converts_a_volume_there_and_back_and_to_the_end() {
         "{stdout}"
     );
     assert!(stdout.contains("\nUndo file          "), "{stdout}");
+    // Finalizing stops once the journal is there, for want of an `e2fsck` to check the
+    // result with: where `fst` looks for its tools, there is none. That is no refusal, as
+    // the volume was written to, and the file on the host is still there to say what was
+    // under way.
+    let tools = scratch("cli-migrate.tools");
+    let _ = fs::remove_dir_all(&tools);
+    fs::create_dir(&tools).unwrap();
+    let path = env::var_os("PATH").unwrap();
+    for tool in ["debugfs", "tune2fs"] {
+        let mut found = env::split_paths(&path).map(|dir| dir.join(tool));
+        let found = found.find(|tool| tool.exists()).unwrap();
+        symlink(found, tools.join(tool)).unwrap();
+    }
+    let mut stopped = Command::new(env!("CARGO_BIN_EXE_fst"));
+    let stopped = stopped.args(["migrate", "finalize", image, "--undo-file", undo_file]);
+    let stopped = stopped.env("PATH", &tools).output().unwrap();
+    let stderr = String::from_utf8(stopped.stderr).unwrap();
+    assert_eq!(stopped.status.code(), Some(CORRUPTION), "{stderr}");
+    assert!(
+        stderr.contains("stopped while checking the filesystem"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`fst migrate finalize`") && undo.exists(),
+        "{stderr}"
+    );
+    let features = || {
+        let mut summary = Command::new("dumpe2fs");
+        let summary = summary.args(["-h", image]).output().unwrap().stdout;
+        let summary = String::from_utf8(summary).unwrap();
+        let features = summary
+            .lines()
+            .find(|line| line.starts_with("Filesystem features:"));
+        features.unwrap().to_string()
+    };
+    assert!(features().contains("has_journal") && !features().contains("dir_index"));
+    // Doing it once more takes it up from there: the directories get the hash trees that
+    // are asked for this time, the result is checked, and the file goes.
     let (code, stdout, stderr) = step("finalize", &["--htree", "--json"]);
     assert_eq!(code, OK, "{stderr}");
+    assert!(features().contains("dir_index") && !undo.exists());
     let report = json(&stdout);
     let fstab = report["fstab"].as_str().unwrap();
     let line = format!(

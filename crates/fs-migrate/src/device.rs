@@ -26,6 +26,12 @@ pub trait BlockDevice: BlockReader {
     /// Whether this is a block device rather than an image of one, which is what has a
     /// partition table entry, can be mounted, and takes the device-mapper to preview.
     fn is_block_device(&self) -> bool;
+
+    /// Whether `path` names this volume, for the tools that are given the volume by its
+    /// name to be given the one that is open here. A volume that has no name is not asked.
+    fn same_file(&self, _path: &Path) -> io::Result<bool> {
+        Ok(true)
+    }
 }
 
 /// Major and minor number of a device.
@@ -219,15 +225,17 @@ pub(crate) fn guardrails(
     let mut warnings = Vec::new();
     if let Some(undo_dir) = undo_dir {
         let kept = match sys::backing(undo_dir).map_err(on_host(undo_dir))? {
-            Backing::Memory => Some("is kept in memory"),
-            Backing::Overlay => Some("is an overlay, which a live system keeps in memory"),
+            Backing::Memory => Some("is kept in memory: it is gone with the next reboot"),
+            Backing::Overlay => Some(
+                "is an overlayfs, which may be volatile if it is backed by tmpfs, as that of a \
+                 live system is: it may be gone with the next reboot",
+            ),
             Backing::Other => None,
         };
         if let Some(kept) = kept {
             warnings.push(format!(
-                "the undo file in {} is on a filesystem that {kept}: it is gone with the next \
-                 reboot, and the way back with it unless the volume still holds its own copy; \
-                 --undo-file on a disk keeps it",
+                "the undo file in {} is on a filesystem that {kept}, and the way back with it \
+                 unless the volume still holds its own copy; --undo-file on a disk keeps it",
                 undo_dir.display()
             ));
         }
@@ -288,7 +296,7 @@ impl OsDevice {
         options.read(true).write(true);
         if block_device(path).is_none() {
             let file = options.open(path)?;
-            return match sys::lock(&file) {
+            return match sys::lock(&file, false) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(MigrateError::Busy),
                 locked => Ok(locked.and_then(|()| Self::from(file, false))?),
             };
@@ -308,9 +316,12 @@ impl OsDevice {
     }
 
     /// Opens a whole disk for the sake of its partition table. It is not claimed: the other
-    /// partitions on it may well be mounted.
+    /// partitions on it may well be mounted. It is locked, though, as whoever changes a
+    /// partition table locks its disk, for as long as it stays open: the conversion of
+    /// another partition of the disk waits its turn to read the table and to write it.
     pub(crate) fn open_disk(path: &Path) -> io::Result<Self> {
         let file = File::options().read(true).write(true).open(path)?;
+        sys::lock(&file, true)?;
         Self::from(file, true)
     }
 
@@ -342,6 +353,11 @@ impl BlockDevice for OsDevice {
 
     fn is_block_device(&self) -> bool {
         self.block
+    }
+
+    fn same_file(&self, path: &Path) -> io::Result<bool> {
+        let (open, named) = (self.file.metadata()?, fs::metadata(path)?);
+        Ok((open.dev(), open.ino()) == (named.dev(), named.ino()))
     }
 }
 

@@ -57,13 +57,21 @@ impl Drop for SignalMask {
     }
 }
 
-/// Claims `file` for this process alone until it is closed, or fails at once with
-/// `WouldBlock` if another process has claimed it.
-pub(crate) fn lock(file: &File) -> io::Result<()> {
-    // SAFETY: the descriptor is open for as long as `file` is borrowed.
-    match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+/// Claims `file` for whoever has it open here until it is closed. If someone else has
+/// claimed it, this waits for them to be done if it is to `wait`, and fails at once with
+/// `WouldBlock` if not.
+pub(crate) fn lock(file: &File, wait: bool) -> io::Result<()> {
+    let how = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed.
+        if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
+            return Ok(());
+        }
+        // A signal that came while waiting is no reason not to wait on.
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 

@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ext4_plan::{BLOCK_SIZE, PlanOptions};
+use ext4_plan::{ANCHOR_INO, BLOCK_SIZE, PlanOptions, UNDO_INO};
 use ext4_synth::BlockSink;
 use fs_migrate::{
     BlockDevice, Direction, MigrateError, OsDevice, Outcome, RunOptions, StagingGuard, UndoHost,
@@ -252,6 +252,13 @@ fn debugfs(image: &Path, request: &str) -> Vec<u8> {
     run.output().unwrap().stdout
 }
 
+/// Has `debugfs` carry out one request on `image` that changes it.
+fn debugfs_write(image: &Path, request: &str) {
+    let mut run = Command::new("debugfs");
+    let run = run.args(["-w", "-R", request]).arg(image);
+    assert!(run.output().unwrap().status.success(), "{request}");
+}
+
 fn assert_reads(image: &Path, files: &[(&str, Vec<u8>)]) {
     for (path, contents) in files {
         assert!(
@@ -370,11 +377,7 @@ fn rollback_is_refused_once_the_seal_is_broken() {
         (&format!("freeb {kept}")[..], "NTFS's, and ext4 has it free"),
     ];
     for (request, why) in breaks {
-        let run = Command::new("debugfs")
-            .args(["-w", "-R", request])
-            .arg(&image)
-            .output();
-        assert!(run.unwrap().status.success());
+        debugfs_write(&image, request);
         let broken = fs::read(&image).unwrap();
         assert!(broken != converted, "{request} changed nothing");
         for refused in [
@@ -518,12 +521,23 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
     // the contents of a file, and nothing that a filesystem that mounts is taken back by.
     // The file is made of as many blocks as the record takes, none of which is a hole, and
     // is given its contents where it lies.
+    //
+    // It is the third file to be made since, and so has the very inode that `/.fst/undo`
+    // had, as the one before it has that of the anchor: finalizing freed them. Both are
+    // immutable, as the two were, and neither is what the two were for that.
     let forged = scratch("lifecycle-finalize.forged");
     fs::write(&forged, vec![0xAA; committed.to_bytes().len()]).unwrap();
-    let write = format!("write {} forged", forged.display());
-    let mut run = Command::new("debugfs");
-    let run = run.args(["-w", "-R", &write]).arg(&image);
-    assert!(run.output().unwrap().status.success());
+    for (name, ino) in [
+        ("first", None),
+        ("second", Some(ANCHOR_INO)),
+        ("forged", Some(UNDO_INO)),
+    ] {
+        debugfs_write(&image, &format!("write {} {name}", forged.display()));
+        let Some(ino) = ino else { continue };
+        let stat = String::from_utf8(debugfs(&image, &format!("stat /{name}"))).unwrap();
+        assert!(stat.starts_with(&format!("Inode: {ino} ")), "{stat}");
+        debugfs_write(&image, &format!("set_inode_field <{ino}> flags 0x80010"));
+    }
     let first = String::from_utf8(debugfs(&image, "bmap /forged 0")).unwrap();
     let first: u64 = first.trim().parse().unwrap();
     let blocks = 2 + 2 * committed.header_blocks;
@@ -663,7 +677,15 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
         left: AtomicUsize::new(2),
     };
     let failed = migrate_finalize(dying, &image, host(Some(&undo)), false);
-    assert!(matches!(failed, Err(MigrateError::Io(_))), "{failed:?}");
+    // That is no refusal: the volume was written to, and finalizing is what goes on.
+    let interrupted = matches!(
+        failed,
+        Err(MigrateError::Interrupted {
+            resume: "finalize",
+            ..
+        })
+    );
+    assert!(interrupted, "{failed:?}");
     let begun = fs::read(&image).unwrap();
     assert!(begun != converted);
     let record = fs::read(&undo).unwrap();
@@ -989,6 +1011,17 @@ fn recovery_converges_from_wherever_the_power_fails() {
     // saying that the commit went through, long after the volume says that it is being
     // taken back: with its group descriptors gone, and the superblock still in block 0.
     // That file is no reason to commit again what is on its way out.
+    //
+    // The volume was mounted meanwhile, which wrote its superblock anew: it is no longer
+    // the one that the commit left, and a write of block 0 that is cut short leaves
+    // sectors of it between those of the old header that are neither header's.
+    let mounted = scratch("lifecycle-crash.mounted");
+    fs::write(&mounted, &converted).unwrap();
+    debugfs_write(&mounted, "ssv mnt_count 1");
+    let converted = fs::read(&mounted).unwrap();
+    for sector in [2, 3].map(|sector| sector * SECTOR..(sector + 1) * SECTOR) {
+        assert!(converted[sector.clone()] != whole.new_header[sector]);
+    }
     fs::write(&undo, &committed).unwrap();
     let device = LogDevice::new(MemDevice::new(converted.clone()), &undo);
     migrate_rollback(&device, &image, host(Some(&undo))).unwrap();

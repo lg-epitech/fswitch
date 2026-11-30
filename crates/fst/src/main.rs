@@ -25,7 +25,8 @@ use crate::target::TargetFs;
 const OK: u8 = 0;
 /// Warnings, or a salvage that left something out.
 const WARNINGS: u8 = 1;
-/// The volume is damaged, or a commit stopped and left it neither filesystem.
+/// The volume is damaged, or a step of a conversion stopped once it had begun to write,
+/// and left the volume between what it was and what it was to be.
 const CORRUPTION: u8 = 2;
 /// The command line or the device is not something `fst` can work with. Nothing was
 /// written.
@@ -295,8 +296,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(OK);
             }
             eprintln!("fst: {}: {error}", cli.command.device().display());
-            // A commit that stopped is no refusal: the volume was written to, and is not
-            // known to be either filesystem.
+            // A commit, a rollback or a finalization that stopped is no refusal: the volume
+            // was written to, and is not known to be what it was or what it was to be.
             let interrupted = error.downcast_ref::<MigrateError>();
             let interrupted = matches!(interrupted, Some(MigrateError::Interrupted { .. }));
             ExitCode::from(if interrupted { CORRUPTION } else { REFUSED })

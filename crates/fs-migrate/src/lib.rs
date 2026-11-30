@@ -83,12 +83,15 @@ pub enum MigrateError {
     Verification(String),
     #[error("the volume changed while it was being converted; nothing of NTFS's was touched")]
     SourceChanged,
+    /// A commit, a rollback or a finalization stopped once it had begun to write.
     #[error(
-        "the commit stopped while {step}: {source}; the volume may be neither NTFS nor ext4 \
-         now, and nothing must mount it before `fst migrate recover` has run"
+        "stopped while {step}: {source}; the volume may be neither what it was nor what it \
+         was to be now, and nothing must mount it before `fst migrate {resume}` has run"
     )]
     Interrupted {
         step: &'static str,
+        /// The step of a conversion that takes it up again: `recover`, or `finalize`.
+        resume: &'static str,
         source: io::Error,
     },
     #[error("no undo record was found, on the host or on the volume")]

@@ -6,7 +6,8 @@
 //!
 //! A GPT is kept twice, and the copies are changed one after the other, each made durable
 //! before the next is begun: whenever the writing stops, one of the two is whole. Which of
-//! them has which type then is for the change that is made next to settle.
+//! them has which type then is for the change that is made next to settle, and it begins
+//! with the copy that is not whole, so that the one that is stays so until the other is too.
 
 use std::fmt;
 
@@ -23,6 +24,8 @@ const GPT_SIGNATURE: &[u8] = b"EFI PART";
 const GPT_HEADER: usize = 92;
 /// More than any GPT has of partition entries, which is 16 KiB by default.
 const MAX_ENTRIES: u64 = 1 << 20;
+/// The type that the MBR of a disk with a GPT gives the one partition that it has.
+const PROTECTIVE_MBR: u8 = 0xEE;
 /// The types of partitions that the firmware boots from, or that Windows recovers itself
 /// from or keeps its own volumes in, as [`PartitionType`] writes them out, and what each is.
 const PROTECTED: [(&str, &str); 8] = [
@@ -126,8 +129,8 @@ pub struct Retype {
     pub old: PartitionType,
     pub new: PartitionType,
     /// What to write to the disk: each step made durable before the next is begun, which
-    /// for a GPT is its backup copy and then its primary one. Empty if every copy of the
-    /// table has `new` already.
+    /// for a GPT is one of its copies and then the other. Empty if every copy of the table
+    /// has `new` already.
     pub steps: Vec<Vec<Patch>>,
 }
 
@@ -247,13 +250,14 @@ enum Table {
 
 /// Finds partition `index` of `disk`, counted from 1, and the type that it has: in the MBR,
 /// or in the primary copy of a GPT, which is the one that is read first by whatever reads
-/// the table.
+/// the table. `None` for a logical partition of an MBR, whose type is kept in a chain of
+/// boot records and not in the MBR.
 fn find(
     disk: &dyn BlockReader,
     sector_size: u64,
     index: u32,
     start: u64,
-) -> Result<(Table, PartitionType), String> {
+) -> Result<Option<(Table, PartitionType)>, String> {
     let slot = index
         .checked_sub(1)
         .ok_or("partitions are counted from 1")? as usize;
@@ -270,36 +274,40 @@ fn find(
             return Err(elsewhere());
         }
         let kind = PartitionType::Gpt(primary.kind(entry));
-        return Ok((Table::Gpt { primary, entry }, kind));
+        return Ok(Some((Table::Gpt { primary, entry }, kind)));
     }
     if mbr[510..512] != [0x55, 0xAA] {
         return Err("the disk has no partition table".into());
     }
+    // An MBR that stands in front of a GPT says nothing of the partitions of the disk.
+    if (0..4).any(|slot| mbr[446 + 16 * slot + 4] == PROTECTIVE_MBR) {
+        return Err("the disk has a GPT whose header is gone".into());
+    }
     if slot >= 4 {
-        return Err(format!(
-            "partition {index} is a logical one, whose type is not in the MBR"
-        ));
+        return Ok(None);
     }
     let entry = 446 + 16 * slot;
     if u64::from(u32_at(mbr, entry + 8)) * sector_size != start {
         return Err(elsewhere());
     }
-    Ok((Table::Mbr { entry }, PartitionType::Mbr(mbr[entry + 4])))
+    let kind = PartitionType::Mbr(mbr[entry + 4]);
+    Ok(Some((Table::Mbr { entry }, kind)))
 }
 
 /// Reads the type of partition `index` of `disk`, counted from 1, which starts at byte
-/// `start`: from the MBR, or from the primary copy of a GPT if that copy is sound.
+/// `start`: from the MBR, or from the primary copy of a GPT if that copy is sound. `None`
+/// for a logical partition of an MBR, whose type is not read.
 pub fn partition_type(
     disk: &dyn BlockReader,
     sector_size: u64,
     index: u32,
     start: u64,
-) -> Result<PartitionType, String> {
+) -> Result<Option<PartitionType>, String> {
     match find(disk, sector_size, index, start)? {
-        (Table::Gpt { primary, .. }, _) if !primary.whole() => {
+        Some((Table::Gpt { primary, .. }, _)) if !primary.whole() => {
             Err("the GPT has partition entries that fail their checksum".into())
         }
-        (_, kind) => Ok(kind),
+        found => Ok(found.map(|(_, kind)| kind)),
     }
 }
 
@@ -317,7 +325,8 @@ pub fn partition_type(
 /// entries of one that was being written may have the one type while its header still has
 /// the checksum of them with the other. Such a table is taken for what it is, and both of
 /// its copies are given the new type: a header is one sector, written whole or not at all,
-/// and so is a type.
+/// and so is a type. The copy that is not whole is the first to be: until it is, the other
+/// is the only one that a table can be read from, and is left as it is.
 pub fn retype(
     disk: &dyn BlockReader,
     sector_size: u64,
@@ -326,7 +335,8 @@ pub fn retype(
     between: Option<[PartitionType; 2]>,
     to: impl FnOnce(PartitionType) -> PartitionType,
 ) -> Result<Retype, String> {
-    let (table, old) = find(disk, sector_size, index, start)?;
+    let logical = || format!("partition {index} is a logical one, whose type is not in the MBR");
+    let (table, old) = find(disk, sector_size, index, start)?.ok_or_else(logical)?;
     let new = to(old);
     let (primary, entry, guid) = match (table, new) {
         (Table::Gpt { primary, entry }, PartitionType::Gpt(guid)) => (primary, entry, guid),
@@ -347,7 +357,12 @@ pub fn retype(
             return Ok(Retype { old, new, steps });
         }
     };
-    let backup = Gpt::read(disk, sector_size, u64_at(&primary.header, 32))?;
+    // The other copy is in another sector than this one, or there is none.
+    let alternate = u64_at(&primary.header, 32);
+    if alternate <= 1 {
+        return Err("the GPT has no backup copy but itself".into());
+    }
+    let backup = Gpt::read(disk, sector_size, alternate)?;
     // The backup leads back to the primary, and both say the same of the disk: where
     // partitions may lie, which disk it is, and how many entries of what size there are.
     let paired = u64_at(&backup.header, 32) == 1
@@ -373,11 +388,17 @@ pub fn retype(
     if !(same && alike && sound(&primary) && sound(&backup)) {
         return Err("the two copies of the GPT differ".into());
     }
-    // The backup first: whenever the writing stops, one of the two copies is whole.
+    // The backup first, unless it is the only copy that is whole: whenever the writing
+    // stops, and it may stop time and again, one of the two copies is.
     let behind = |gpt: &Gpt| !(gpt.whole() && gpt.kind(entry) == guid);
-    let copies = [backup, primary].into_iter().filter(behind);
-    let steps = copies.map(|gpt| gpt.retype(entry, guid)).collect();
-    Ok(Retype { old, new, steps })
+    let mut copies: Vec<Gpt> = [backup, primary].into_iter().filter(behind).collect();
+    copies.sort_by_key(Gpt::whole);
+    let steps = copies.into_iter().map(|gpt| gpt.retype(entry, guid));
+    Ok(Retype {
+        old,
+        new,
+        steps: steps.collect(),
+    })
 }
 
 #[cfg(test)]
@@ -388,7 +409,7 @@ mod tests {
 
     use ntfs_core::MemReader;
 
-    use super::{PartitionType, Patch, partition_type, retype};
+    use super::{PartitionType, Patch, crc32, partition_type, retype};
 
     const WINDOWS: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
     const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
@@ -435,6 +456,25 @@ mod tests {
         for patch in patches {
             let at = patch.offset as usize;
             image.0[at..at + patch.bytes.len()].copy_from_slice(&patch.bytes);
+        }
+    }
+
+    /// Hands `each` the disk `image` as every cut of the power while `steps` are written
+    /// can leave it: within a step, any of its writes may have made it and any not, on top
+    /// of the steps before it, which were durable.
+    fn cuts(image: &MemReader, steps: &[Vec<Patch>], each: &mut dyn FnMut(MemReader)) {
+        let mut durable = MemReader(image.0.clone());
+        for step in steps {
+            for made in 0..1 << step.len() {
+                let mut cut = MemReader(durable.0.clone());
+                let made = step
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| made >> at & 1 != 0);
+                apply(&mut cut, made.map(|(_, patch)| patch));
+                each(cut);
+            }
+            apply(&mut durable, step);
         }
     }
 
@@ -485,6 +525,17 @@ mod tests {
         image.0[last + 60] ^= 1;
         let refused = retype(&image, 512, 2, SECOND, None, PartitionType::linux);
         assert!(refused.unwrap_err().contains("fails its checksum"));
+        // Nor is a table one to write to whose primary copy names itself as its backup: it
+        // passes for both, and is one copy all the same.
+        image.0[512 + 32..512 + 40].copy_from_slice(&1u64.to_le_bytes());
+        image.0[512 + 16..512 + 20].fill(0);
+        let checksum = crc32(&image.0[512..512 + 92]);
+        image.0[512 + 16..512 + 20].copy_from_slice(&checksum.to_le_bytes());
+        let refused = retype(&image, 512, 2, SECOND, None, PartitionType::linux);
+        assert_eq!(
+            refused.unwrap_err(),
+            "the GPT has no backup copy but itself"
+        );
     }
 
     #[test]
@@ -503,35 +554,47 @@ mod tests {
         apply(&mut retyped, change.steps.iter().flatten());
         let between = Some([change.old, change.new]);
 
-        // The power fails within a step, of which any of the writes may have made it and
-        // any not, on top of the steps before it, which were durable.
-        let mut durable = MemReader(original.0.clone());
-        for step in &change.steps {
-            for made in 0..1 << step.len() {
-                let mut cut = MemReader(durable.0.clone());
-                let made = step
-                    .iter()
-                    .enumerate()
-                    .filter(|(at, _)| made >> at & 1 != 0);
-                apply(&mut cut, made.map(|(_, patch)| patch));
-                // One copy of the table is whole, and whoever reads it has a type from it.
-                let (kind, said) = second_type(&cut.0, &path);
-                assert!([WINDOWS, LINUX].contains(&&kind[..]), "{kind}: {said}");
-                // A table that is not known to have been cut short is left alone if it was,
-                // and one that is known to is settled: back, or on.
-                let whole = [&original.0, &retyped.0].contains(&&cut.0);
-                let strict = retype(&cut, 512, 2, SECOND, None, PartitionType::linux);
-                assert_eq!(strict.is_ok(), whole, "{strict:?}");
-                for (to, settled) in [(change.old, &original), (change.new, &retyped)] {
-                    let settle = retype(&cut, 512, 2, SECOND, between, |_| to).unwrap();
+        // One copy of the table is whole, and whoever reads it has a type from it.
+        let reads = |cut: &MemReader| {
+            let (kind, said) = second_type(&cut.0, &path);
+            assert!([WINDOWS, LINUX].contains(&&kind[..]), "{kind}: {said}");
+        };
+        cuts(&original, &change.steps, &mut |cut| {
+            reads(&cut);
+            // A table that is not known to have been cut short is left alone if it was,
+            // and one that is known to is settled: back, or on.
+            let whole = [&original.0, &retyped.0].contains(&&cut.0);
+            let strict = retype(&cut, 512, 2, SECOND, None, PartitionType::linux);
+            assert_eq!(strict.is_ok(), whole, "{strict:?}");
+            for (to, settled) in [(change.old, &original), (change.new, &retyped)] {
+                let settle = |cut: &MemReader| {
+                    let settle = retype(cut, 512, 2, SECOND, between, |_| to).unwrap();
                     let mut cut = MemReader(cut.0.clone());
                     apply(&mut cut, settle.steps.iter().flatten());
                     assert!(cut.0 == settled.0, "{settle:?}");
                     assert_eq!(second_type(&cut.0, &path).1, "");
-                }
+                    settle.steps
+                };
+                // The power may fail again while the table is settled, and a copy still
+                // reads then, and the table is settled all the same by the next attempt.
+                cuts(&cut, &settle(&cut), &mut |again| {
+                    reads(&again);
+                    settle(&again);
+                });
             }
-            apply(&mut durable, step);
-        }
+        });
+        // That takes the copy that is not whole to be the first that is written: here the
+        // primary one, of which the type made it and the header did not. The backup copy
+        // is the only one that reads until then, and a write to it that stopped would leave
+        // none.
+        let mut torn = MemReader(original.0.clone());
+        apply(&mut torn, &change.steps[0]);
+        apply(&mut torn, &change.steps[1][..1]);
+        let back = retype(&torn, 512, 2, SECOND, between, |_| change.old).unwrap();
+        assert_eq!(
+            back.steps.iter().map(ends).collect::<Vec<_>>(),
+            [false, true]
+        );
 
         // Copies that differ by another type than the two are no change cut short.
         let efi = PartitionType::Gpt([0xEF; 16]);
@@ -556,7 +619,7 @@ mod tests {
             let path = disk("protected", label, kind);
             let image = MemReader(std::fs::read(&path).unwrap());
             std::fs::remove_file(&path).unwrap();
-            let kind = partition_type(&image, 512, 2, SECOND).unwrap();
+            let kind = partition_type(&image, 512, 2, SECOND).unwrap().unwrap();
             assert_eq!(
                 (&kind.to_string()[..], kind.protected()),
                 (written, protected)

@@ -30,7 +30,7 @@ use crate::device::{self, Overlay, Partition, directory};
 use crate::part::{self, PartitionType, PartitionTypeBackup, Retype};
 use crate::preview::{self, Gate};
 use crate::seal::{self, Ext4, IMMUTABLE_FL};
-use crate::undo::{self, Found, UndoHost, UndoRecord, UndoSource, UndoState};
+use crate::undo::{self, Found, UndoHost, UndoRecord, UndoSource, UndoState, absent};
 use crate::{BlockDevice, CommitShield, MigrateError, OsDevice, StagingGuard, on_host};
 
 const BLOCK: usize = BLOCK_SIZE as usize;
@@ -184,12 +184,17 @@ fn put(
 ) -> Result<(), MigrateError> {
     let written = device.write_all_at(offset, bytes);
     let durable = written.and_then(|()| device.sync_data());
-    durable.map_err(|source| MigrateError::Interrupted { step, source })
+    durable.map_err(|source| MigrateError::Interrupted {
+        step,
+        resume: "recover",
+        source,
+    })
 }
 
 /// The type that the partition table gives the volume at `path`, if the volume is a
-/// partition: an error for a table that is not understood.
-fn partition_type(path: &Path) -> Option<Result<PartitionType, String>> {
+/// partition: an error for a table that is not understood, and no type for a logical
+/// partition, whose type is not read.
+fn partition_type(path: &Path) -> Option<Result<Option<PartitionType>, String>> {
     let Partition {
         disk,
         number,
@@ -266,6 +271,7 @@ impl Retyped {
                 .and_then(|()| self.disk.sync_data());
             durable.map_err(|source| MigrateError::Interrupted {
                 step: "retyping the partition",
+                resume: "recover",
                 source,
             })?;
         }
@@ -337,10 +343,11 @@ pub fn migrate_run(
         warnings.push(warning);
     };
     // What the partition table takes the volume for says what the machine needs it for,
-    // whatever is to become of that type.
+    // whatever is to become of that type. A table that does not say is not one to convert
+    // a partition of: it may well be one that the machine needs as it is.
     let mut retype = !options.no_part_type;
     match partition_type(path) {
-        Some(Ok(kind)) => {
+        Some(Ok(Some(kind))) => {
             if let Some(what) = kind.protected() {
                 return Err(MigrateError::Refused(format!(
                     "the partition has the type {kind}, which is that of {what}: the machine \
@@ -348,11 +355,20 @@ pub fn migrate_run(
                 )));
             }
         }
-        Some(Err(why)) => {
-            warn(format!(
-                "the type of the partition cannot be told, and stays what it is: {why}"
-            ));
+        Some(Ok(None)) => {
+            warn(
+                "the partition is a logical one, whose type is not in the MBR: it cannot be \
+                 told, and stays what it is"
+                    .into(),
+            );
             retype = false;
+        }
+        Some(Err(why)) => {
+            return Err(MigrateError::Refused(format!(
+                "the type of the partition cannot be told: {why}; the machine or Windows may \
+                 rely on the partition as it is, and it is not converted before its partition \
+                 table is sound"
+            )));
         }
         None => {}
     }
@@ -599,11 +615,12 @@ fn save(
     }
 }
 
-/// Whether the volume holds an ext4 filesystem that was finalized: one with a journal, and
-/// without the anchor that a filesystem on probation keeps the blocks of NTFS by.
-fn finalized(volume: &dyn BlockReader) -> bool {
-    let sealed = |fs: &Ext4<'_>| fs.inode(ANCHOR_INO).is_ok_and(|anchor| anchor.is_sealed());
-    Ext4::open(volume, 0).is_ok_and(|fs| fs.has_journal && !sealed(&fs))
+/// Whether the volume holds an ext4 filesystem that was finalized: one with a journal,
+/// which a filesystem on probation has none of. Nothing else is asked: the inodes of
+/// `/.fst` are free once it is, and the next files that are made may get them.
+fn finalized(volume: &dyn BlockReader) -> io::Result<bool> {
+    let fs = absent(Ext4::open(volume, 0))?;
+    Ok(fs.is_some_and(|fs| fs.has_journal))
 }
 
 /// Passes a volume that no undo record was found of as the NTFS volume that no commit has
@@ -647,7 +664,7 @@ pub fn migrate_recover(
     let mut warnings = Vec::new();
     let block0 = first_block(device)?;
     // Whatever reads like an undo record in a filesystem that was finalized is none.
-    if finalized(device) {
+    if finalized(device)? {
         return Err(MigrateError::NotInProbation(
             "it was finalized, which leaves nothing to settle and no way back".into(),
         ));
@@ -753,11 +770,15 @@ fn roll_back(
     device.read_exact_at(record.backup_vbr_offset, &mut backup_vbr)?;
     // A rollback that got as far as block 0 has nothing left to restore.
     let restore = header != record.old_header || backup_vbr != record.old_backup_vbr;
+    let on_volume_alone = !matches!(source, UndoSource::File(_));
     if restore && sealed {
         seal::verify(device, &record)?;
-    } else if restore {
+    } else if restore || on_volume_alone {
         // The old header is only good for the volume that it was taken from. Written over
-        // one that was mounted as NTFS and changed since, it would undo what changed.
+        // one that was mounted as NTFS and changed since, it would undo what changed. And a
+        // record that was found on a volume that has its old header may be one that was
+        // put there, in a file that is gone since: what it says the partition was is only
+        // believed of the volume that it was taken of.
         let ntfs = record.ntfs(device);
         let model = VolumeModel::open(&ntfs);
         let fingerprint = model.and_then(|model| model.fingerprint(&ntfs));
@@ -1004,6 +1025,20 @@ fn debugfs(volume: &OsStr, requests: &str) -> Result<(), MigrateError> {
     })
 }
 
+/// Adapter for `map_err` that makes an interruption of whatever stops a finalization once
+/// it has begun to write: the volume is no longer the one that it was, whatever the failure
+/// was of, and `fst migrate finalize` is what takes it up again.
+fn finalizing<E: Into<MigrateError>>(step: &'static str) -> impl FnOnce(E) -> MigrateError {
+    move |error| MigrateError::Interrupted {
+        step,
+        resume: "finalize",
+        source: match error.into() {
+            MigrateError::Io(source) => source,
+            error => io::Error::other(error.to_string()),
+        },
+    }
+}
+
 /// Ends the probation of the ext4 filesystem on `device`, which is at `path`: from here on
 /// it is a filesystem like any other, and there is no way back to NTFS.
 ///
@@ -1018,8 +1053,12 @@ fn debugfs(volume: &OsStr, requests: &str) -> Result<(), MigrateError> {
 /// claimed for as long as it can be: `debugfs` lifts the immutability and removes `/.fst`,
 /// which frees every block that only NTFS had a use for, `tune2fs` adds the journal, and
 /// `e2fsck` gives the directories their hash trees if `htree` asks for them and has the
-/// last word on the result. Whatever of this is interrupted is taken up again by doing it
-/// once more.
+/// last word on the result.
+///
+/// Whatever of this stops once it has begun is [`Interrupted`](MigrateError::Interrupted),
+/// and is taken up again by doing it once more: for a filesystem that has its journal
+/// already, by the file on the host, which is there for as long as there is anything left
+/// to do and says that the volume is being finalized.
 pub fn migrate_finalize(
     device: impl BlockDevice,
     path: &Path,
@@ -1028,21 +1067,120 @@ pub fn migrate_finalize(
 ) -> Result<FinalizeReport, MigrateError> {
     let mut warnings = Vec::new();
     let not_on_probation = |why: &str| MigrateError::NotInProbation(why.into());
-    let fs = Ext4::open(&device, 0).map_err(|error| not_on_probation(&error.to_string()))?;
-    if fs.has_journal {
-        return Err(not_on_probation(
-            "it has a journal, so it was finalized already",
-        ));
+    // e2fsprogs is given the volume by its name, which is to be a name of what is open here.
+    if !device.same_file(path)? {
+        return Err(MigrateError::Refused(format!(
+            "{} is another volume than the one that was opened",
+            path.display()
+        )));
     }
+    let fs = Ext4::open(&device, 0).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => not_on_probation(&error.to_string()),
+        _ => error.into(),
+    })?;
     let block0 = first_block(&device)?;
     let found = undo::discover(&device, path, host, &mut warnings)?;
-    let Some(found) = found.filter(|found| found.record.is_committed(&block0)) else {
-        return Err(not_on_probation(
-            "no undo record of it was found, so it is none that fst converted and has yet to \
-             finalize; if finalizing was interrupted with /.fst gone already, `tune2fs -O \
-             has_journal` is what was left to do",
-        ));
+    let found = found.filter(|found| found.record.is_committed(&block0));
+    let (uuid, label) = (uuid_text(&fs.uuid), fs.label.clone());
+    let (host, files_unsealed, tails_zeroed) = if fs.has_journal {
+        // The journal is the last that is written before the result is checked. A file on
+        // the host that outlasted it is of a finalization that stopped right there.
+        let begun = |found: &Found| found.record.state == UndoState::Finalizing;
+        let Some((file, _)) = found.filter(begun).and_then(|found| found.host) else {
+            return Err(not_on_probation(
+                "it has a journal, so it was finalized already",
+            ));
+        };
+        (Some(HostCopy::open(&file, false)?), 0, 0)
+    } else {
+        let found = found.ok_or_else(|| {
+            not_on_probation(
+                "no undo record of it was found, so it is none that fst converted and has yet \
+                 to finalize; if finalizing was interrupted with /.fst gone already, `tune2fs \
+                 -O has_journal` is what was left to do",
+            )
+        })?;
+        end_probation(&device, path, &fs, found)?
     };
+
+    // A directory only gets a hash tree in a filesystem that says it has them. Neither
+    // feature is added to a filesystem that has it already.
+    let volume: &OsStr = path.as_ref();
+    let features = if htree {
+        "has_journal,dir_index"
+    } else {
+        "has_journal"
+    };
+    preview::output("tune2fs", &["-O".as_ref(), features.as_ref(), volume])
+        .map_err(finalizing("adding the journal"))?;
+    // e2fsck takes no volume that another has claimed. With the claim goes what kept the
+    // volume from being mounted, so that it is looked at once more whether it is.
+    drop(device);
+    let check = |flags: &str, sound: &[i32]| {
+        let check = preview::run("e2fsck", &[flags.as_ref(), volume])?;
+        if check
+            .status
+            .code()
+            .is_some_and(|code| sound.contains(&code))
+        {
+            return Ok(());
+        }
+        let problem = String::from_utf8_lossy(&check.stdout).trim().to_string();
+        Err(MigrateError::Tool {
+            tool: "e2fsck",
+            problem,
+        })
+    };
+    let checked = || {
+        device::unmounted(path)?;
+        // Rebuilding directories changes the filesystem, which e2fsck reports as it would
+        // report having repaired one: by exiting with 1.
+        if htree {
+            check("-fyD", &[0, 1])?;
+        }
+        check("-fn", &[0])
+    };
+    checked().map_err(finalizing("checking the filesystem"))?;
+    // The file on the host was what a finalization that stopped is taken up again by. With
+    // nothing left to take up, it goes too.
+    if let Some(host) = &host
+        && let Err(error) = host.remove()
+    {
+        let file = host.path.display();
+        warnings.push(format!(
+            "{file} is spent, and could not be removed: {error}"
+        ));
+    }
+    let named = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    let name: String = label
+        .chars()
+        .map(|c| if named(c) { c } else { '_' })
+        .collect();
+    let name = if name.is_empty() { "data" } else { &name };
+    Ok(FinalizeReport {
+        fstab: format!("UUID={uuid} /mnt/{name} ext4 defaults,noatime 0 2"),
+        uuid,
+        label,
+        files_unsealed,
+        tails_zeroed,
+        htree,
+        warnings,
+    })
+}
+
+/// The part of [`migrate_finalize`] that there is no way back from: marks the undo record
+/// `found` of the filesystem `fs` on `device`, zeroes what NTFS left past the ends of
+/// files, lifts the seal and frees what only NTFS had a use for.
+///
+/// Returns the copy of the record on the host, and how many files were unsealed and how
+/// many had the end of their last block zeroed.
+fn end_probation(
+    device: &dyn BlockDevice,
+    path: &Path,
+    fs: &Ext4<'_>,
+    found: Found,
+) -> Result<(Option<HostCopy>, u64, u64), MigrateError> {
+    let not_on_probation = |why: &str| MigrateError::NotInProbation(why.into());
     let Found {
         mut record,
         host,
@@ -1146,113 +1284,70 @@ pub fn migrate_finalize(
     ] {
         requests += if there { request } else { "" };
     }
-    let (uuid, label) = (uuid_text(&fs.uuid), fs.label.clone());
 
     // The way back is gone from here on, and every copy of the record says so before the
     // first block is written that NTFS had: a rollback from a volume that stopped being
-    // what it was would bring back another than the one that was.
+    // what it was would bring back another than the one that was. Whatever fails from the
+    // first write to the volume on has interrupted what is under way, and refused nothing.
     let host = host.map(|(file, _)| HostCopy::open(&file, false));
     let host = host.transpose()?;
-    let finalizing = record.sector(UndoState::Finalizing);
+    let mark = record.sector(UndoState::Finalizing);
     if let Some(host) = &host {
-        host.write(&finalizing).map_err(on_host(&host.path))?;
+        host.write(&mark).map_err(on_host(&host.path))?;
     }
     if let Some((on_volume, _)) = on_volume {
-        device.write_all_at(on_volume, &finalizing)?;
-        device.sync_data()?;
+        let marked = device.write_all_at(on_volume, &mark);
+        let durable = marked.and_then(|()| device.sync_data());
+        durable.map_err(finalizing("marking the undo record"))?;
     }
     let zeroes = [0; BLOCK];
-    for &(_, block, tail) in &tails {
-        device.write_all_at(block * BLOCK_SIZE + tail as u64, &zeroes[tail..])?;
-    }
-    device.sync_data()?;
+    let mut zeroed = tails.iter().map(|&(_, block, tail)| {
+        device.write_all_at(block * BLOCK_SIZE + tail as u64, &zeroes[tail..])
+    });
+    let durable = zeroed
+        .try_for_each(|zeroed| zeroed)
+        .and_then(|()| device.sync_data());
+    durable.map_err(finalizing("zeroing what NTFS left past the ends of files"))?;
 
     // e2fsprogs opens the volume itself. It stays claimed here meanwhile, so that nothing
     // mounts a filesystem that is half of what it is to be.
-    let volume: &OsStr = path.as_ref();
-    if !requests.is_empty() {
-        debugfs(volume, &requests)?;
-        // Every request may have failed without a word, so the volume is asked.
-        let fs = Ext4::open(&device, 0)?;
-        let mut left = 0;
-        fs.sealed(made, |_| {
-            left += 1;
-            Ok(())
-        })?;
-        let kept = fs.lookup(ROOT_INO, ".fst")? == Some(FST_INO)
-            || fs.allocated(ANCHOR_INO)?
-            || fs.allocated(UNDO_INO)?;
-        if left != 0 || kept {
-            let kept = if kept { ", and /.fst where it was" } else { "" };
-            return Err(MigrateError::Tool {
-                tool: "debugfs",
-                problem: format!("left {left} files immutable{kept}"),
-            });
+    let freed = || -> Result<(), MigrateError> {
+        if !requests.is_empty() {
+            debugfs(path.as_ref(), &requests)?;
+            // Every request may have failed without a word, so the volume is asked.
+            let fs = Ext4::open(device, 0)?;
+            let mut left = 0;
+            fs.sealed(made, |_| {
+                left += 1;
+                Ok(())
+            })?;
+            let kept = fs.lookup(ROOT_INO, ".fst")? == Some(FST_INO)
+                || fs.allocated(ANCHOR_INO)?
+                || fs.allocated(UNDO_INO)?;
+            if left != 0 || kept {
+                let kept = if kept { ", and /.fst where it was" } else { "" };
+                return Err(MigrateError::Tool {
+                    tool: "debugfs",
+                    problem: format!("left {left} files immutable{kept}"),
+                });
+            }
         }
-    }
-    // The blocks of the record are free now, and nothing has had the time to take them. A
-    // record that still lies there goes before a journal or a file comes to lie around it.
-    let first = record.location[0].start;
-    let stale = UndoRecord::read_at(&device, first)?;
-    if stale.is_some_and(|stale| stale.same_conversion(&record)) {
-        device.write_all_at(first * BLOCK_SIZE, &zeroes)?;
-        device.sync_data()?;
-    }
-    // A directory only gets a hash tree in a filesystem that says it has them.
-    let features = if htree {
-        "has_journal,dir_index"
-    } else {
-        "has_journal"
-    };
-    preview::output("tune2fs", &["-O".as_ref(), features.as_ref(), volume])?;
-    // e2fsck takes no volume that another has claimed. With the claim goes what kept the
-    // volume from being mounted, so that it is looked at once more whether it is.
-    drop(device);
-    device::unmounted(path)?;
-    let check = |flags: &str, sound: &[i32]| {
-        let check = preview::run("e2fsck", &[flags.as_ref(), volume])?;
-        if check
-            .status
-            .code()
-            .is_some_and(|code| sound.contains(&code))
-        {
-            return Ok(());
+        // The blocks of the record are free now, and a record that still lies there goes
+        // before a journal or a file comes to lie around it. Unless one has: a filesystem
+        // that was mounted since they were freed may have given them to a file, which the
+        // block then belongs to, whatever it holds.
+        let first = record.location[0].start;
+        let free = Ext4::open(device, 0)?.first_free(&record.location)? == Some(first);
+        let stale = match free {
+            true => UndoRecord::read_at(device, first)?,
+            false => None,
+        };
+        if stale.is_some_and(|stale| stale.same_conversion(&record)) {
+            device.write_all_at(first * BLOCK_SIZE, &zeroes)?;
+            device.sync_data()?;
         }
-        let problem = String::from_utf8_lossy(&check.stdout).trim().to_string();
-        Err(MigrateError::Tool {
-            tool: "e2fsck",
-            problem,
-        })
+        Ok(())
     };
-    // Rebuilding directories changes the filesystem, which e2fsck reports as it would
-    // report having repaired one: by exiting with 1.
-    if htree {
-        check("-fyD", &[0, 1])?;
-    }
-    check("-fn", &[0])?;
-    // The file on the host was what a finalization that stopped is taken up again by. With
-    // nothing left to take up, it goes too.
-    if let Some(host) = &host
-        && let Err(error) = host.remove()
-    {
-        let file = host.path.display();
-        warnings.push(format!(
-            "{file} is spent, and could not be removed: {error}"
-        ));
-    }
-    let named = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    let name: String = label
-        .chars()
-        .map(|c| if named(c) { c } else { '_' })
-        .collect();
-    let name = if name.is_empty() { "data" } else { &name };
-    Ok(FinalizeReport {
-        fstab: format!("UUID={uuid} /mnt/{name} ext4 defaults,noatime 0 2"),
-        uuid,
-        label,
-        files_unsealed,
-        tails_zeroed: tails.len() as u64,
-        htree,
-        warnings,
-    })
+    freed().map_err(finalizing("freeing what only NTFS needed"))?;
+    Ok((host, files_unsealed, tails.len() as u64))
 }

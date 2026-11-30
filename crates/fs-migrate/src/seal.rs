@@ -319,11 +319,15 @@ impl<'a> Ext4<'a> {
                 self.reader.read_exact_at(at, &mut block)?;
                 let mut rest = &block[..];
                 // An entry is its inode, its length, the length of its name and its type,
-                // and then the name.
-                while let Some(entry) = rest.get(..8) {
-                    let len = usize::from(u16_at(entry, 4));
-                    let named = rest.get(8..8 + usize::from(entry[6]));
-                    let (Some(named), Some(next)) = (named, rest.get(len.max(8)..)) else {
+                // and then the name: all of it within the length, which is a multiple of
+                // four and takes the entry to the next one, or to the end of the block.
+                while !rest.is_empty() {
+                    let entry = rest.get(..8).unwrap_or(&[0; 8]);
+                    let (len, named) = (usize::from(u16_at(entry, 4)), 8 + usize::from(entry[6]));
+                    let sound = len >= 8 && len % 4 == 0 && named <= len;
+                    let (true, Some(named), Some(next)) =
+                        (sound, rest.get(8..named), rest.get(len..))
+                    else {
                         return Err(invalid(format!("directory {directory} is damaged")));
                     };
                     if u32_at(entry, 0) != 0 && named == name.as_bytes() {
@@ -429,9 +433,9 @@ impl<'a> Ext4<'a> {
         Ok(())
     }
 
-    /// The first block of `ranges`, which are sorted, that the block bitmaps have free. A
+    /// The first block of `ranges`, in their order, that the block bitmaps have free. A
     /// group whose bitmap was never written has every block free that these could be.
-    fn first_free(&self, ranges: &[Range<u64>]) -> io::Result<Option<u64>> {
+    pub(crate) fn first_free(&self, ranges: &[Range<u64>]) -> io::Result<Option<u64>> {
         let mut bitmap = [0; BLOCK_SIZE as usize];
         let mut loaded = None;
         for block in ranges.iter().cloned().flatten() {

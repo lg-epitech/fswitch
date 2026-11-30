@@ -86,7 +86,7 @@ fs-tools/
 │   │   ├── commit.rs  # 5-step ordered barrier, partition-type update, recover, rollback, finalize
 │   │   ├── sys.rs     # The crate's only `unsafe`: geteuid, sigprocmask, mlock, FIEMAP
 │   │   └── snapshot.rs# (v2) Optional dm-snapshot + snapshot-merge (--probation=snapshot)
-│   └── fst/           # Single static CLI binary (exit codes: 0 ok, 1 warn, 2 corrupt or commit interrupted, 3 refused with zero writes)
+│   └── fst/           # Single static CLI binary (exit codes: 0 ok, 1 warn, 2 corrupt or commit, rollback or finalize interrupted, 3 refused with zero writes)
 └── testkit/           # (dev-only) mkntfs/Windows fixtures, corruption injector, dm-log-writes harness
 ```
 
