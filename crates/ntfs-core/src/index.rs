@@ -1,6 +1,7 @@
 //! `$I30` directory indexes.
 
 use crate::attr::{AttrType, Content, FileName, FileRef};
+use crate::bitmap::is_stored;
 use crate::stream::{read_stream_range, zeroed};
 use crate::{BlockReader, BootSector, Diagnostic, File, IndexError, fixup, le};
 
@@ -79,7 +80,13 @@ pub fn read_directory(
                 damaged(Some(listed), IndexError::Unlisted);
                 blocks = listed;
             }
-            let mut in_use = zeroed(blocks.div_ceil(8)).map_err(IndexError::Unreadable)?;
+            // Blocks listed in a hole or past the valid data would read as unused and go
+            // unvisited; those that are stored are visited all the same.
+            let len = blocks.div_ceil(8);
+            if !is_stored(bitmap, len, cluster) {
+                damaged(None, IndexError::Unstored);
+            }
+            let mut in_use = zeroed(len).map_err(IndexError::Unreadable)?;
             let read = read_stream_range(reader, boot, bitmap, 0, &mut in_use);
             read.map_err(IndexError::Unreadable).map(|_| in_use)
         });
@@ -130,7 +137,8 @@ pub fn read_directory(
 fn node_entries(node: &[u8]) -> Result<Vec<IndexEntry>, IndexError> {
     let walk = || {
         let (first, end) = (le::u32(node, 0)? as usize, le::u32(node, 4)? as usize);
-        let mut rest = node.get(first..end)?;
+        // Entries start behind the header, never within it.
+        let mut rest = node.get(first..end).filter(|_| first >= NODE_HEADER)?;
         let mut entries = Vec::new();
         loop {
             // Nothing of an entry may be read from beyond the length it states.
@@ -200,6 +208,12 @@ mod tests {
         let mut spilling = b.clone();
         spilling[10] += 16;
         let torn = names(&node(&[a.clone(), spilling, last.clone()]));
+        assert!(matches!(torn, Err(IndexError::Malformed)), "{torn:?}");
+        // Entries placed over the node header, which here reads as a final entry and so as a
+        // node that lists nothing.
+        let mut overlapping = node(&[a.clone(), last.clone()]);
+        (overlapping[0], overlapping[12]) = (0, LAST_ENTRY as u8);
+        let torn = names(&overlapping);
         assert!(matches!(torn, Err(IndexError::Malformed)), "{torn:?}");
         // An entry too short to hold even its own header.
         let mut stub = b;

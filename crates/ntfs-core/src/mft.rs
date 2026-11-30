@@ -1,5 +1,6 @@
 //! `$MFT`: bootstrap from record 0, bulk scan, and stitching of records into files.
 
+use std::mem;
 use std::ops::Range;
 
 use rayon::prelude::*;
@@ -8,8 +9,11 @@ use crate::attr::{
     AttrType, Content, FileName, FileRef, NonResident, NtfsName, ReparsePoint, StandardInformation,
     Stream, WslMetadata,
 };
+use crate::bitmap::is_stored;
 use crate::stream::{read_at_most, read_stream_range, zeroed};
-use crate::{BlockReader, BootSector, Diagnostic, Error, File, RecordError, fixup, le, runlist};
+use crate::{
+    BlockReader, BootSector, Diagnostic, Error, File, RecordError, Run, fixup, le, runlist,
+};
 
 /// Bytes of `$MFT` read per sequential request, then parsed in parallel.
 const SCAN_CHUNK: usize = 4 << 20;
@@ -27,11 +31,6 @@ const RESERVED: Range<u64> = 16..24;
 const IN_USE: u16 = 0x0001;
 const DIRECTORY: u16 = 0x0002;
 const END_OF_ATTRIBUTES: u32 = 0xFFFF_FFFF;
-/// The base-record field of a record that is not an extension.
-const NO_BASE: FileRef = FileRef {
-    record: 0,
-    sequence: 0,
-};
 
 /// One in-use MFT record: either a file's base record or an extension holding more of its
 /// attributes.
@@ -39,8 +38,22 @@ struct Record {
     sequence: u16,
     hard_links: u16,
     is_directory: bool,
-    base: FileRef,
+    /// The file that an extension record belongs to; `None` in a base record, whose field is
+    /// zero.
+    base: Option<FileRef>,
     extents: Vec<Extent>,
+}
+
+/// What the scan made of one slot of the MFT.
+enum Slot {
+    /// An in-use record holding attributes that no file has taken yet.
+    Live(Record),
+    /// An in-use record whose attributes have all gone to its file.
+    Spent,
+    /// A record marked free, or space that was never formatted.
+    Free,
+    /// A record that could not be read or parsed, as already reported.
+    Lost,
 }
 
 /// An attribute as one record holds it; a non-resident stream may span several.
@@ -65,12 +78,16 @@ pub(crate) fn load(
     boot: &BootSector,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<File>, Error> {
-    let (mft, bitmap) = bootstrap(reader, boot)?;
-    let mut records = scan(reader, boot, &mft, bitmap.as_ref(), diagnostics);
+    let mft = bootstrap(reader, boot)?;
+    let mut slots = scan(reader, boot, &mft, diagnostics);
 
     let mut files = Vec::new();
-    for number in 0..records.len() {
-        let Some(base) = records[number].take_if(|record| record.base == NO_BASE) else {
+    for number in 0..slots.len() {
+        let slot = &mut slots[number];
+        if !matches!(slot, Slot::Live(record) if record.base.is_none()) {
+            continue;
+        }
+        let Slot::Live(base) = mem::replace(slot, Slot::Spent) else {
             continue;
         };
         let number = number as u64;
@@ -89,7 +106,7 @@ pub(crate) fn load(
             let found = if entry.file.record == number {
                 entry.file == owner && extents.iter().any(|extent| entry.names(extent))
             } else {
-                claim(&mut records, owner, &entry)
+                claim(&mut slots, owner, &entry)
                     .map(|extent| claimed.push(extent))
                     .is_some()
             };
@@ -134,23 +151,23 @@ pub(crate) fn load(
         files.push(file);
     }
     // Whatever is left extends a base record that never claimed it, or not all of it.
-    for (number, record) in records.iter().enumerate() {
-        if let Some(record) = record {
-            let (record, base) = (number as u64, record.base.record);
+    for (record, slot) in (0..).zip(&slots) {
+        if let Slot::Live(Record {
+            base: Some(base), ..
+        }) = slot
+        {
+            let base = base.record;
             diagnostics.push(Diagnostic::OrphanExtension { record, base });
         }
     }
+    verify_bitmap(reader, boot, &mft, &files, &slots, diagnostics);
     verify_mirror(reader, boot, &mft, &files, diagnostics);
     Ok(files)
 }
 
 /// Assembles the complete `$MFT` data stream from record 0, following its attribute list into
-/// extension records when the MFT is fragmented enough to need them. Also returns the head of
-/// record 0's bitmap of records in use, if it has one.
-fn bootstrap(
-    reader: &dyn BlockReader,
-    boot: &BootSector,
-) -> Result<(Stream, Option<Stream>), Error> {
+/// extension records when the MFT is fragmented enough to need them.
+fn bootstrap(reader: &dyn BlockReader, boot: &BootSector) -> Result<Stream, Error> {
     let size = boot.mft_record_size as usize;
     let is_data = |extent: &Extent| {
         let stream = &extent.stream;
@@ -168,6 +185,9 @@ fn bootstrap(
         .read_exact_at(offset, &mut raw)
         .map_err(Error::io(offset))?;
     let base = parse(0, &mut raw, "record 0 is damaged")?;
+    if base.base.is_some() {
+        return Err(Error::MftBootstrap("record 0 is an extension record"));
+    }
     let owner = FileRef {
         record: 0,
         sequence: base.sequence,
@@ -178,13 +198,6 @@ fn bootstrap(
         .position(|extent| is_data(extent) && extent.lowest_vcn == 0);
     let data = data.ok_or(Error::MftBootstrap("record 0 has no non-resident $DATA"))?;
     let mut mft = extents.swap_remove(data).stream;
-    let is_bitmap = |extent: &Extent| {
-        extent.stream.ty == AttrType::BITMAP && extent.stream.name.units().is_empty()
-    };
-    let bitmap = extents
-        .iter()
-        .position(is_bitmap)
-        .map(|at| extents.swap_remove(at).stream);
 
     let list = extents
         .iter()
@@ -202,20 +215,25 @@ fn bootstrap(
         if entry.ty != AttrType::DATA || !entry.name.units().is_empty() || entry.lowest_vcn == 0 {
             continue;
         }
-        let offset = entry.file.record.saturating_mul(size as u64);
-        if read_stream_range(reader, boot, &mft, offset, &mut raw)? != size {
-            return Err(Error::MftBootstrap("extension record lies outside $MFT"));
-        }
-        let record = parse(entry.file.record, &mut raw, "extension record is damaged")?;
-        if record.base != owner || record.sequence != entry.file.sequence {
-            return Err(Error::MftBootstrap(
-                "extension record belongs to another file",
-            ));
-        }
-        let extent = record
-            .extents
-            .into_iter()
-            .find(|extent| entry.names(extent));
+        // Record 0 may hold further extents itself, and is no extension record to be read back
+        // as one.
+        let extent = if entry.file == owner {
+            let at = extents.iter().position(|extent| entry.names(extent));
+            at.map(|at| extents.swap_remove(at))
+        } else {
+            let offset = entry.file.record.saturating_mul(size as u64);
+            if read_stream_range(reader, boot, &mft, offset, &mut raw)? != size {
+                return Err(Error::MftBootstrap("extension record lies outside $MFT"));
+            }
+            let record = parse(entry.file.record, &mut raw, "extension record is damaged")?;
+            if record.base != Some(owner) || record.sequence != entry.file.sequence {
+                return Err(Error::MftBootstrap(
+                    "extension record belongs to another file",
+                ));
+            }
+            let mut extents = record.extents.into_iter();
+            extents.find(|extent| entry.names(extent))
+        };
         if !extent.is_some_and(|extent| append(&mut mft, extent)) {
             return Err(Error::MftBootstrap("$DATA extents do not line up"));
         }
@@ -228,7 +246,7 @@ fn bootstrap(
             "$MFT is sparse, compressed or encrypted",
         ));
     }
-    Ok((mft, bitmap))
+    Ok(mft)
 }
 
 /// Compares the first records of `$MFT` with their copies in `$MFTMirr`.
@@ -256,7 +274,10 @@ fn verify_mirror(
     let mirror = files.iter().take(2).find(|file| file.record == 1);
     let mirror = mirror.and_then(|file| file.stream(AttrType::DATA, ""));
     let listed = mirror.map_or(u64::MAX, |mirror| mirror.size() / size as u64);
-    let records = (cluster / size as u64).min(listed).max(MIRRORED_RECORDS);
+    if listed < MIRRORED_RECORDS {
+        diagnostics.push(Diagnostic::MftMirrorTruncated { records: listed });
+    }
+    let records = (cluster / size as u64).max(MIRRORED_RECORDS).min(listed);
 
     let volume = boot.total_clusters() * cluster;
     let (mut primary, mut copy) = (vec![0; size], vec![0; size]);
@@ -289,16 +310,14 @@ fn verify_mirror(
     }
 }
 
-/// Parses every record of the MFT, indexed by record number. Free, uninitialised, unreadable
-/// and damaged records are `None`; all but a free record that `bitmap` agrees is free leave a
-/// diagnostic.
+/// Parses every record of the MFT, indexed by record number. Unreadable and damaged records
+/// leave a diagnostic.
 fn scan(
     reader: &dyn BlockReader,
     boot: &BootSector,
     mft: &Stream,
-    bitmap: Option<&Stream>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<Option<Record>> {
+) -> Vec<Slot> {
     let size = boot.mft_record_size as usize;
     let Content::NonResident(data) = &mft.content else {
         return Vec::new();
@@ -315,92 +334,142 @@ fn scan(
             records: end / size as u64,
         });
     }
-    let in_use = record_bitmap(reader, boot, bitmap, end / size as u64, diagnostics);
-    let allocated = |record: u64| {
-        let bits = in_use.get((record / 8) as usize);
-        bits.is_some_and(|bits| bits >> (record % 8) & 1 != 0) && !RESERVED.contains(&record)
-    };
 
-    let mut records = Vec::new();
+    let mut slots = Vec::new();
     let mut buf = vec![0; end.min(SCAN_CHUNK as u64) as usize];
     for offset in (0..end).step_by(SCAN_CHUNK) {
         let chunk = &mut buf[..(end - offset).min(SCAN_CHUNK as u64) as usize];
         let first = offset / size as u64;
-        let mut unreadable = Vec::new();
-        match read_stream_range(reader, boot, mft, offset, chunk) {
-            Ok(_) => {}
-            // One bad sector must not cost four megabytes of records: retry one at a time.
-            Err(Error::Io { .. }) => {
-                for (record, raw) in (first..).zip(chunk.chunks_mut(size)) {
-                    let offset = record * size as u64;
-                    if let Err(error) = read_stream_range(reader, boot, mft, offset, raw) {
-                        unreadable.push(record);
-                        diagnostics.push(Diagnostic::UnreadableRecord { record, error });
-                    }
-                }
-            }
-            // A corrupt mapping would fail every one of those retries the same way.
-            Err(error) => {
-                let (record, ty) = (0, AttrType::DATA);
-                diagnostics.push(Diagnostic::UnreadableStream { record, ty, error });
-                records.extend(chunk.chunks(size).map(|_| None));
-                continue;
-            }
-        }
+        let lost = read_records(reader, boot, mft, &data.runs, offset, chunk, diagnostics);
         let (parsed, found): (Vec<_>, Vec<_>) = chunk
             .par_chunks_mut(size)
             .enumerate()
             .map(|(index, raw)| {
                 let record = first + index as u64;
                 let mut found = Vec::new();
-                if unreadable.binary_search(&record).is_ok() {
-                    return (None, found);
+                if lost.binary_search(&record).is_ok() {
+                    return (Slot::Lost, found);
                 }
-                let parsed = match parse_record(record, raw, &mut found) {
-                    // Dropping the slot in silence would also drop its claim on clusters.
-                    Ok(None) if allocated(record) => {
-                        found.push(Diagnostic::MissingRecord { record });
-                        None
-                    }
-                    Ok(parsed) => parsed,
+                let slot = match parse_record(record, raw, &mut found) {
+                    Ok(Some(parsed)) => Slot::Live(parsed),
+                    Ok(None) => Slot::Free,
                     Err(error) => {
                         found.push(Diagnostic::DamagedRecord { record, error });
-                        None
+                        Slot::Lost
                     }
                 };
-                (parsed, found)
+                (slot, found)
             })
             .unzip();
-        records.extend(parsed);
+        slots.extend(parsed);
         diagnostics.extend(found.into_iter().flatten());
     }
-    records
+    slots
 }
 
-/// Reads the bits of `$MFT`'s bitmap that cover its first `records` records, as far as the
-/// extent held in record 0 reaches; records beyond that simply go unchecked.
-fn record_bitmap(
+/// Fills `chunk` with the records of `$MFT` from byte `offset` on. Returns the numbers of
+/// those that could not be read, in ascending order; each is covered by a diagnostic.
+fn read_records(
     reader: &dyn BlockReader,
     boot: &BootSector,
-    bitmap: Option<&Stream>,
-    records: u64,
+    mft: &Stream,
+    runs: &[Run],
+    offset: u64,
+    chunk: &mut [u8],
     diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<u8> {
-    let Some(bitmap) = bitmap else {
-        return Vec::new();
+) -> Vec<u64> {
+    let mut lost = Vec::new();
+    if read_stream_range(reader, boot, mft, offset, chunk).is_ok() {
+        return lost;
+    }
+    // Whatever failed, the runs around it must not share its fate: retry one run at a time.
+    let size = u64::from(boot.mft_record_size);
+    let cluster = u64::from(boot.cluster_size);
+    let end = offset + chunk.len() as u64;
+    let within = |range: Range<u64>| (range.start - offset) as usize..(range.end - offset) as usize;
+    for run in runs {
+        let start = run.vcn.saturating_mul(cluster).max(offset);
+        let stop = (run.vcn + run.clusters).saturating_mul(cluster).min(end);
+        if start >= stop {
+            continue;
+        }
+        // On clusters smaller than a record, one may straddle two runs and count for both.
+        let records = start / size..stop.div_ceil(size);
+        match read_stream_range(reader, boot, mft, start, &mut chunk[within(start..stop)]) {
+            Ok(_) => {}
+            // One bad sector must not cost a whole run of records: retry one at a time.
+            Err(Error::Io { .. }) => {
+                for record in records {
+                    let at = record * size;
+                    let raw = &mut chunk[within(at..at + size)];
+                    if let Err(error) = read_stream_range(reader, boot, mft, at, raw) {
+                        lost.push(record);
+                        diagnostics.push(Diagnostic::UnreadableRecord { record, error });
+                    }
+                }
+            }
+            // A corrupt mapping would fail every one of those retries the same way.
+            Err(error) => {
+                lost.extend(records);
+                let (record, ty) = (0, AttrType::DATA);
+                diagnostics.push(Diagnostic::UnreadableStream { record, ty, error });
+            }
+        }
+    }
+    lost
+}
+
+/// Holds what the scan found in every slot against `$MFT`'s bitmap of records in use. This
+/// waits for record 0 to be stitched, as the bitmap may lie in one of its extension records.
+fn verify_bitmap(
+    reader: &dyn BlockReader,
+    boot: &BootSector,
+    mft: &Stream,
+    files: &[File],
+    slots: &[Slot],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let (record, ty) = (0, AttrType::BITMAP);
+    let file = files.first().filter(|file| file.record == 0);
+    let Some(bitmap) = file.and_then(|file| file.stream(ty, "")) else {
+        diagnostics.push(Diagnostic::MissingStream { record, ty });
+        return;
     };
-    let len = bitmap
-        .backed_size(boot.cluster_size)
-        .min(records.div_ceil(8));
+    // Zeroes read from a hole or from past the valid data would pass live records off as free.
+    let scanned = slots.len() as u64;
+    if !is_stored(bitmap, scanned.div_ceil(8), boot.cluster_size.into()) {
+        diagnostics.push(Diagnostic::MalformedAttribute { record, ty });
+        return;
+    }
+    // The scan stops at the valid data length. Records that `$MFT` holds beyond it were never
+    // written, so none of them may be allocated either, as far as the bitmap goes on.
+    let size = u64::from(boot.mft_record_size);
+    let held = mft.backed_size(boot.cluster_size).min(reader.len()) / size;
+    let len = bitmap.backed_size(boot.cluster_size).min(held.div_ceil(8));
     let read = zeroed(len).and_then(|mut bits| {
         read_stream_range(reader, boot, bitmap, 0, &mut bits)?;
         Ok(bits)
     });
-    read.unwrap_or_else(|error| {
-        let (record, ty) = (0, AttrType::BITMAP);
-        diagnostics.push(Diagnostic::UnreadableStream { record, ty, error });
-        Vec::new()
-    })
+    let bits = match read {
+        Ok(bits) => bits,
+        Err(error) => {
+            diagnostics.push(Diagnostic::UnreadableStream { record, ty, error });
+            return;
+        }
+    };
+    for record in 0..held.min(len * 8) {
+        let allocated = bits[(record / 8) as usize] >> (record % 8) & 1 != 0;
+        match slots.get(record as usize) {
+            Some(Slot::Live(_) | Slot::Spent) if !allocated => {
+                diagnostics.push(Diagnostic::UnallocatedRecord { record });
+            }
+            // Dropping the slot in silence would also drop its claim on clusters.
+            Some(Slot::Free) | None if allocated && !RESERVED.contains(&record) => {
+                diagnostics.push(Diagnostic::MissingRecord { record });
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Parses the record in `raw`, undoing its fixups in place. `Ok(None)` means the slot holds no
@@ -428,15 +497,20 @@ fn parse_record(
     }
 
     let layout = || {
-        let used = raw.get(..le::u32(raw, 24)? as usize)?;
+        let base = le::u64(raw, 32)?;
         let record = Record {
             sequence: le::u16(raw, 16)?,
             hard_links: le::u16(raw, 18)?,
             is_directory: flags & DIRECTORY != 0,
-            base: FileRef::from_raw(le::u64(raw, 32)?),
+            base: (base != 0).then(|| FileRef::from_raw(base)),
             extents: Vec::new(),
         };
-        Some((record, used.get(usize::from(le::u16(raw, 20)?)..)?))
+        // The attributes lie within the bytes in use, behind the update sequence array, which
+        // the fixups have shown to lie behind the header.
+        let array_end = usize::from(le::u16(raw, 4)?) + 2 * usize::from(le::u16(raw, 6)?);
+        let (first, used) = (usize::from(le::u16(raw, 20)?), le::u32(raw, 24)? as usize);
+        let attributes = raw.get(first..used)?;
+        (first >= array_end).then_some((record, attributes))
     };
     let (mut record, mut attributes) = layout().ok_or(RecordError::Malformed)?;
     loop {
@@ -463,7 +537,12 @@ fn parse_attribute(ty: AttrType, attribute: &[u8]) -> Option<Extent> {
     let name = NtfsName::from_le_bytes(name.get(..2 * usize::from(*attribute.get(9)?))?);
     let flags = le::u16(attribute, 12)?;
     let instance = le::u16(attribute, 14)?;
-    let (lowest_vcn, content) = if *attribute.get(8)? == 0 {
+    let non_resident = match attribute.get(8)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let (lowest_vcn, content) = if !non_resident {
         let value = attribute.get(usize::from(le::u16(attribute, 20)?)..)?;
         (
             0,
@@ -491,7 +570,7 @@ fn parse_attribute(ty: AttrType, attribute: &[u8]) -> Option<Extent> {
         };
         let data = NonResident {
             runs,
-            compression_unit: le::u16(attribute, 34)?,
+            compression_unit: *attribute.get(34)?,
             allocated_size: size(40)?,
             data_size: size(48)?,
             initialized_size: size(56)?,
@@ -555,11 +634,14 @@ fn attribute_list(mut list: &[u8]) -> Option<Vec<ListEntry>> {
 
 /// Takes the extent that `entry` describes out of the extension record it names, provided
 /// that record extends `owner`.
-fn claim(records: &mut [Option<Record>], owner: FileRef, entry: &ListEntry) -> Option<Extent> {
-    let slot = records.get_mut(usize::try_from(entry.file.record).ok()?)?;
-    let record = slot
-        .as_mut()
-        .filter(|record| record.base == owner && record.sequence == entry.file.sequence)?;
+fn claim(slots: &mut [Slot], owner: FileRef, entry: &ListEntry) -> Option<Extent> {
+    let slot = slots.get_mut(usize::try_from(entry.file.record).ok()?)?;
+    let Slot::Live(record) = slot else {
+        return None;
+    };
+    if record.base != Some(owner) || record.sequence != entry.file.sequence {
+        return None;
+    }
     let at = record
         .extents
         .iter()
@@ -568,7 +650,7 @@ fn claim(records: &mut [Option<Record>], owner: FileRef, entry: &ListEntry) -> O
     // An extension record is spent once it is empty; anything that no entry claims keeps it
     // around to be reported as orphaned.
     if record.extents.is_empty() {
-        *slot = None;
+        *slot = Slot::Spent;
     }
     Some(extent)
 }
@@ -580,16 +662,20 @@ fn assemble(file: &mut File, mut extents: Vec<Extent>, diagnostics: &mut Vec<Dia
     extents.sort_by(|a, b| a.key().cmp(&b.key()));
     for extent in extents {
         let ty = extent.stream.ty;
-        let decoded = match &extent.stream.content {
-            Content::Resident(value) if ty == AttrType::STANDARD_INFORMATION => {
+        // Extents come sorted, so the stream that one continues or repeats is the last, if any.
+        let same = |head: &&mut Stream| head.ty == ty && head.name == extent.stream.name;
+        let decoded = match (ty, &extent.stream.content) {
+            (AttrType::STANDARD_INFORMATION, Content::Resident(value)) => {
                 StandardInformation::parse(value).map(|info| file.standard_info = Some(info))
             }
-            Content::Resident(value) if ty == AttrType::FILE_NAME => {
+            (AttrType::FILE_NAME, Content::Resident(value)) => {
                 FileName::parse(value).map(|name| file.names.push(name))
             }
-            Content::NonResident(_) => {
+            // Neither ever leaves its record. Kept as a stream, a name moved out of it would go
+            // missing without a word.
+            (AttrType::STANDARD_INFORMATION | AttrType::FILE_NAME, Content::NonResident(_)) => None,
+            (_, Content::NonResident(_)) => {
                 let vcn = extent.lowest_vcn;
-                let same = |head: &&mut Stream| head.ty == ty && head.name == extent.stream.name;
                 let gap = Diagnostic::ExtentGap { record, ty, vcn };
                 match file.streams.last_mut().filter(same) {
                     // A second head would leave two streams answering to one name.
@@ -606,8 +692,11 @@ fn assemble(file: &mut File, mut extents: Vec<Extent>, diagnostics: &mut Vec<Dia
                 }
                 Some(())
             }
-            Content::Resident(_) => {
-                file.streams.push(extent.stream);
+            (_, Content::Resident(_)) => {
+                match file.streams.last_mut().filter(same) {
+                    Some(_) => diagnostics.push(Diagnostic::DuplicateStream { record, ty }),
+                    None => file.streams.push(extent.stream),
+                }
                 Some(())
             }
         };
@@ -711,8 +800,11 @@ mod tests {
             }]
         );
 
+        // Resident or not is a flag with two values, not any non-zero byte.
+        attribute[8] = 2;
+        assert!(parse_attribute(AttrType::DATA, &attribute).is_none());
         // The extent that opens a stream is nothing without them.
-        (attribute[16], attribute[24]) = (0, 2);
+        (attribute[8], attribute[16], attribute[24]) = (1, 0, 2);
         assert!(parse_attribute(AttrType::DATA, &attribute).is_none());
     }
 }

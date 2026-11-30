@@ -6,6 +6,8 @@ use crate::{BlockReader, BootSector, Error, Stream, fixup, le};
 /// The page size of every architecture Windows still supports, assumed until a restart page
 /// states its own.
 const DEFAULT_PAGE: u32 = 4096;
+/// The largest page size there is.
+const MAX_PAGE: u32 = 65536;
 /// Bytes that the two restart pages opening `$LogFile` span at that size.
 pub(crate) const DEFAULT_RESTART_LEN: u64 = 2 * DEFAULT_PAGE as u64;
 /// Size of a restart page's header, which its update sequence array follows.
@@ -47,28 +49,34 @@ pub enum Hibernation {
 }
 
 /// Inspects the restart pages of `$LogFile`'s data stream, and also returns how many bytes
-/// the two of them span.
+/// the two of them span, or could span in a journal that holds none.
 pub(crate) fn state(
     reader: &dyn BlockReader,
     boot: &BootSector,
     logfile: &Stream,
 ) -> Result<(LogFileState, u64), Error> {
-    // The second restart page lies one system page after the first, which states that size.
-    let mut header = [0; PAGE_HEADER];
-    let read = read_stream_range(reader, boot, logfile, 0, &mut header)?;
-    let stated = le::u32(&header[..read], 16).filter(|_| header.starts_with(b"RSTR"));
-    let page = stated
-        .filter(|&size| is_page_size(size))
-        .unwrap_or(DEFAULT_PAGE);
-    let mut pages = zeroed(2 * u64::from(page))?;
-    let len = pages.len() as u64;
-    if read_stream_range(reader, boot, logfile, 0, &mut pages)? != pages.len() {
-        return Ok((LogFileState::Corrupt, len));
-    }
-    if pages.iter().all(|&byte| byte == 0xFF) {
+    // The second restart page lies one system page after the first, so both are within reach
+    // of this whatever that size is.
+    let mut head = zeroed(logfile.size().min(2 * u64::from(MAX_PAGE)))?;
+    read_stream_range(reader, boot, logfile, 0, &mut head)?;
+    // Only a journal erased that far is empty. Erased bytes where pages of the default size
+    // would lie may be the lost first page of a larger size, whose second page survives.
+    let len = head.len() as u64;
+    if len >= DEFAULT_RESTART_LEN && head.iter().all(|&byte| byte == 0xFF) {
         return Ok((LogFileState::Empty, len));
     }
-    let (first, second) = pages.split_at_mut(page as usize);
+    // The first page states the size; if it is lost, so is the journal's state.
+    let stated = le::u32(&head, 16).filter(|_| head.starts_with(b"RSTR"));
+    let page = stated
+        .filter(|&size| is_page_size(size))
+        .unwrap_or(DEFAULT_PAGE) as usize;
+    let len = 2 * page as u64;
+    let Some((first, second)) = head
+        .get_mut(..2 * page)
+        .map(|pages| pages.split_at_mut(page))
+    else {
+        return Ok((LogFileState::Corrupt, len));
+    };
     // The two pages are written alternately so that a torn write can only ever cost the newer
     // one. To a driver about to replay the journal the survivor is enough; here, what the lost
     // page said cannot be made up for.
@@ -91,7 +99,7 @@ pub(crate) fn state(
 }
 
 fn is_page_size(size: u32) -> bool {
-    size.is_power_of_two() && (512..=65536).contains(&size)
+    size.is_power_of_two() && (512..=MAX_PAGE).contains(&size)
 }
 
 struct RestartArea {
@@ -125,7 +133,13 @@ fn restart_area(page: &mut [u8]) -> Option<RestartArea> {
     let clients_end = client_array + CLIENT_RECORD * usize::from(clients);
     let fits = client_array >= AREA_HEADER && clients_end <= len && len <= area.len();
     let listed = |client: u16| client == NO_CLIENT || client < clients;
-    if !fits || !listed(free) || !listed(in_use) {
+    // An LSN is a sequence number above an offset into the journal in 8-byte units: 67 bits
+    // less those of the journal's size, which need not be a power of two. ntfs-3g and Linux
+    // hold a restart area to the same rule.
+    let (sequence_bits, file_size) = (le::u32(area, 16)?, le::u64(area, 24)?);
+    let consistent = (2 * page.len() as u64..=i64::MAX as u64).contains(&file_size)
+        && sequence_bits == 67 - (u64::BITS - file_size.leading_zeros());
+    if !fits || !listed(free) || !listed(in_use) || !consistent {
         return None;
     }
     // A client still attached and no clean flag: the same test Windows and ntfs-3g apply.

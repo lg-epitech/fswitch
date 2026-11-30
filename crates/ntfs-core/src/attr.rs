@@ -155,7 +155,7 @@ pub struct NonResident {
     /// Valid data length: bytes from here to `data_size` read as zeroes.
     pub initialized_size: u64,
     /// Log2 of the compression unit in clusters; zero when the stream is not compressed.
-    pub compression_unit: u16,
+    pub compression_unit: u8,
 }
 
 impl Stream {

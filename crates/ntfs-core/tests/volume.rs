@@ -11,9 +11,9 @@ use std::{fs, io};
 
 use ntfs_core::{
     AttrType, BlockReader, BootError, Content, Diagnostic, Error, File, FileReader, FixupError,
-    Hibernation, IndexError, LogFileState, Lznt1Error, MemReader, RecordError, ReparseKind, Run,
-    Stream, VolumeInformation, VolumeModel, WslMetadata, read_directory, read_stream,
-    read_stream_range,
+    Hibernation, IndexError, LogFileState, Lznt1Error, MemReader, NonResident, RecordError,
+    ReparseKind, Run, Stream, VolumeInformation, VolumeModel, WslMetadata, read_directory,
+    read_stream, read_stream_range,
 };
 
 const IMAGE_SIZE: u64 = 16 << 20;
@@ -77,11 +77,15 @@ fn ntfsinfo(image: &Path) -> impl Fn(&str) -> u64 {
 /// A copy of a fresh 4 KiB-cluster volume, for tests that go on to modify it.
 fn fresh() -> MemReader {
     static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
-    MemReader(
-        IMAGE
-            .get_or_init(|| fs::read(mkntfs("fresh.img", CLUSTER)).unwrap())
-            .clone(),
-    )
+    let image = IMAGE.get_or_init(|| {
+        let mut volume = MemReader(fs::read(mkntfs("fresh.img", CLUSTER)).unwrap());
+        // Windows keeps the reserved records allocated in $MFT's bitmap, as must whoever puts
+        // one to use; mkntfs leaves them free.
+        let bitmap = stream_offset(&open(&volume), 0, AttrType::BITMAP, "");
+        volume.0[bitmap + SPARE as usize / 8] = 0xFF;
+        volume.0
+    });
+    MemReader(image.clone())
 }
 
 fn open(volume: &dyn BlockReader) -> VolumeModel {
@@ -288,6 +292,10 @@ fn restart_page(lsn: u64, client_in_use: u16, flags: u16) -> Vec<u8> {
     put(&mut page, 0x3A, client_free.to_le_bytes());
     put(&mut page, 0x3C, client_in_use.to_le_bytes());
     put(&mut page, 0x3E, flags.to_le_bytes());
+    // The 2 MiB journal of a fresh volume: a size of 22 bits, which leaves 67 - 22 to a
+    // sequence number.
+    put(&mut page, 0x40, 45u32.to_le_bytes());
+    put(&mut page, 0x48, (2u64 << 20).to_le_bytes());
     put(&mut page, 0x44, (0x40u16 + 160).to_le_bytes());
     put(&mut page, 0x46, 0x40u16.to_le_bytes());
     protect(&mut page);
@@ -296,6 +304,17 @@ fn restart_page(lsn: u64, client_in_use: u16, flags: u16) -> Vec<u8> {
 
 fn write(volume: &mut MemReader, offset: usize, bytes: &[u8]) {
     volume.0[offset..offset + bytes.len()].copy_from_slice(bytes);
+}
+
+/// Replaces record 0, in `$MFT` and in `$MFTMirr` alike.
+fn replace_mft_record(volume: &mut MemReader, model: &VolumeModel, record: &[u8]) {
+    write(volume, record_offset(model, 0), record);
+    write(volume, model.boot.mft_mirr_lcn as usize * CLUSTER, record);
+}
+
+/// `$MFT`'s bitmap as [`fresh`] leaves it, in a resident attribute.
+fn mft_bitmap() -> Vec<u8> {
+    resident(0xB0, &[0xFF, 0xFF, 0xFF, 0x07])
 }
 
 #[test]
@@ -506,6 +525,37 @@ fn reads_what_ntfs3g_wrote() {
             ),
             "{diagnostics:?}"
         );
+
+        // A bitmap with no valid data reads as zeroes, which must not pass for a directory
+        // whose blocks are all unused.
+        let mut forged = root.clone();
+        let is_bitmap = |stream: &&mut Stream| stream.ty == AttrType::BITMAP;
+        forged.streams.iter_mut().find(is_bitmap).unwrap().content =
+            Content::NonResident(NonResident {
+                runs: vec![Run {
+                    vcn: 0,
+                    lcn: Some(0),
+                    clusters: 1,
+                }],
+                allocated_size: cluster as u64,
+                data_size: 8,
+                initialized_size: 0,
+                compression_unit: 0,
+            });
+        diagnostics.clear();
+        let listed = read_directory(&reader, &model.boot, &forged, &mut diagnostics);
+        assert!(
+            matches!(
+                diagnostics[..],
+                [Diagnostic::DamagedIndex {
+                    directory: ROOT,
+                    block: None,
+                    error: IndexError::Unstored
+                }]
+            ),
+            "{diagnostics:?}"
+        );
+        assert!(listed.len() < entries.len());
     }
 }
 
@@ -804,8 +854,9 @@ fn fingerprint_covers_metadata_but_not_file_data() {
         .last()
         .unwrap();
     assert_eq!(after_flipping(free.start as usize * CLUSTER), clean);
-    // Nor does the journal body count, only its restart area.
-    assert_eq!(after_flipping(restart_area + 8192), clean);
+    // Nor does the journal body count, only where its restart pages may lie: within twice the
+    // largest page size, as this journal is erased and states none.
+    assert_eq!(after_flipping(restart_area + (128 << 10)), clean);
 }
 
 #[test]
@@ -842,6 +893,20 @@ fn classifies_logfile_restart_pages() {
     let mut future = restart_page(40, NO_CLIENT, 0);
     put(&mut future, 28, 3u16.to_le_bytes());
     write(&mut volume, logfile + 4096, &future);
+    assert_eq!(state(&volume), Some(LogFileState::Corrupt));
+
+    // Nor does one whose sequence number bits contradict the size of the journal.
+    let mut inconsistent = restart_page(40, NO_CLIENT, 0);
+    write(&mut volume, logfile + 4096, &inconsistent);
+    assert_eq!(state(&volume), Some(LogFileState::Clean));
+    put(&mut inconsistent, 0x40, 44u32.to_le_bytes());
+    write(&mut volume, logfile + 4096, &inconsistent);
+    assert_eq!(state(&volume), Some(LogFileState::Corrupt));
+
+    // Erased where pages of the default size lie, but not empty: 8192 is where a journal with
+    // 8 KiB pages keeps its second restart page, and this one outlived the first.
+    volume.0[logfile..logfile + 8192].fill(0xFF);
+    write(&mut volume, logfile + 8192, &restart_page(50, 0, 0));
     assert_eq!(state(&volume), Some(LogFileState::Corrupt));
 }
 
@@ -1033,15 +1098,9 @@ fn bootstraps_fragmented_mft_through_its_attribute_list() {
                 &[0x11, 0x05, 0x04],
                 [28_672, 27_648, 27_648],
             ),
-            resident(0xB0, &[0xFF, 0xFF, 0xFF, 0x07]),
+            mft_bitmap(),
         ];
-        let record = file_record(0, 0, &attributes);
-        write(&mut volume, mft, &record);
-        write(
-            &mut volume,
-            model.boot.mft_mirr_lcn as usize * CLUSTER,
-            &record,
-        );
+        replace_mft_record(&mut volume, &model, &file_record(0, 0, &attributes));
         let attributes = [non_resident(
             0x80,
             false,
@@ -1235,6 +1294,248 @@ fn reports_broken_extension_links() {
         "{:?}",
         orphaned.diagnostics
     );
+    assert_eq!(
+        orphaned.hibernation,
+        Hibernation::Unknown,
+        "the extension may have held the name of hiberfil.sys"
+    );
+}
+
+#[test]
+fn mft_with_sequence_zero_claims_nothing_from_base_records() {
+    let mut volume = fresh();
+    let model = open(&volume);
+    // A hibernated Windows, and a $MFT whose sequence number of 0 makes a reference to it read
+    // like the zero that marks a base record. Its list sends for the name of hiberfil.sys, and
+    // places the second extent of $DATA in record 0 itself.
+    let hiberfil = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "hiberfil.sys"),
+        resident(0x80, b"HIBR\0\0\0\0"),
+    ];
+    write(
+        &mut volume,
+        record_offset(&model, SPARE),
+        &file_record(SPARE, 0, &hiberfil),
+    );
+    let base = file_ref(0, 0);
+    let list = [
+        attribute_list_entry(0x10, 0, base, 0),
+        attribute_list_entry(0x30, 0, base, 2),
+        attribute_list_entry(0x30, 0, file_ref(SPARE, 1), 1),
+        attribute_list_entry(0x80, 0, base, 3),
+        attribute_list_entry(0x80, 5, base, 4),
+        attribute_list_entry(0xB0, 0, base, 5),
+    ]
+    .concat();
+    let sizes = [28_672, 27_648, 27_648];
+    let attributes = [
+        standard_information(),
+        resident(0x20, &list),
+        file_name(file_ref(ROOT, 5), "$MFT"),
+        non_resident(0x80, false, 0..5, &[0x11, 0x05, 0x04], sizes),
+        non_resident(0x80, false, 5..7, &[0x11, 0x02, 0x09], [0; 3]),
+        mft_bitmap(),
+    ];
+    let mut record = file_record(0, 0, &attributes);
+    put(&mut record, 16, 0u16.to_le_bytes());
+    replace_mft_record(&mut volume, &model, &record);
+
+    let model = open(&volume);
+    assert!(
+        matches!(
+            model.diagnostics[..],
+            [Diagnostic::UnmatchedListEntry {
+                record: 0,
+                ty: AttrType::FILE_NAME,
+                vcn: 0,
+                holder: SPARE
+            }]
+        ),
+        "{:?}",
+        model.diagnostics
+    );
+    assert_eq!(model.hibernation, Hibernation::Hibernated);
+    let data = model.file(0).unwrap().stream(AttrType::DATA, "").unwrap();
+    let Content::NonResident(mapping) = &data.content else {
+        panic!("resident")
+    };
+    let run = |vcn, lcn, clusters| Run {
+        vcn,
+        lcn: Some(lcn),
+        clusters,
+    };
+    assert_eq!(mapping.runs, [run(0, 4, 5), run(5, 9, 2)]);
+}
+
+#[test]
+fn loses_only_the_mft_run_that_leaves_the_volume() {
+    let mut volume = fresh();
+    let model = open(&volume);
+    // The fifth of $MFT's seven clusters, home of the unused records 16 to 19, mapped to LCN
+    // 0x10000, far past the volume's 4095.
+    let pairs = [
+        0x11, 0x04, 0x04, // 4 clusters at 4
+        0x31, 0x01, 0xFC, 0xFF, 0x00, // 1 cluster at 0x10000
+        0x31, 0x02, 0x09, 0x00, 0xFF, // 2 clusters at 9
+    ];
+    let attributes = [
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "$MFT"),
+        non_resident(0x80, false, 0..7, &pairs, [28_672, 27_648, 27_648]),
+        mft_bitmap(),
+    ];
+    replace_mft_record(&mut volume, &model, &file_record(0, 0, &attributes));
+
+    let damaged = open(&volume);
+    assert!(
+        matches!(
+            damaged.diagnostics[..],
+            [
+                Diagnostic::UnreadableStream {
+                    record: 0,
+                    ty: AttrType::DATA,
+                    error: Error::OutOfVolume { lcn: 0x10000 }
+                },
+                Diagnostic::RunOutOfVolume {
+                    record: 0,
+                    ty: AttrType::DATA,
+                    lcn: 0x10000
+                }
+            ]
+        ),
+        "{:?}",
+        damaged.diagnostics
+    );
+    assert_eq!(
+        damaged.files.len(),
+        model.files.len(),
+        "the records on either side of the run survive"
+    );
+    assert_eq!(damaged.hibernation, Hibernation::Unknown);
+}
+
+#[test]
+fn holds_records_against_the_mft_bitmap_both_ways() {
+    let model = open(&fresh());
+    let upcase = find(&model, "$UpCase").record;
+
+    // A live record that the bitmap calls free is kept, and reported.
+    let mut volume = fresh();
+    let bitmap = stream_offset(&model, 0, AttrType::BITMAP, "");
+    volume.0[bitmap + upcase as usize / 8] &= !(1 << (upcase % 8));
+    let cleared = open(&volume);
+    assert!(
+        matches!(cleared.diagnostics[..], [Diagnostic::UnallocatedRecord { record }] if record == upcase),
+        "{:?}",
+        cleared.diagnostics
+    );
+    assert!(cleared.file(upcase).is_some());
+
+    // $MFT's valid data ends ahead of its last record, $Reparse, which the bitmap still counts.
+    let mut volume = fresh();
+    for record in [
+        record_offset(&model, 0),
+        model.boot.mft_mirr_lcn as usize * CLUSTER,
+    ] {
+        let data = attribute_offset(&volume, record, 0x80);
+        put(&mut volume.0, data + 56, (26 * RECORD as u64).to_le_bytes());
+    }
+    let cut = open(&volume);
+    assert!(
+        matches!(
+            cut.diagnostics[..],
+            [Diagnostic::MissingRecord { record: 26 }]
+        ),
+        "{:?}",
+        cut.diagnostics
+    );
+    assert_eq!(cut.files.len(), model.files.len() - 1);
+    assert_eq!(cut.hibernation, Hibernation::Unknown);
+}
+
+#[test]
+fn reports_mirror_too_short_for_its_four_records() {
+    let mut volume = fresh();
+    let model = open(&volume);
+    // $MFTMirr cut to two records, in its own record and in the mirror copy of that.
+    for mft in [
+        record_offset(&model, 0),
+        model.boot.mft_mirr_lcn as usize * CLUSTER,
+    ] {
+        let data = attribute_offset(&volume, mft + RECORD, 0x80);
+        for size in [48, 56] {
+            put(
+                &mut volume.0,
+                data + size,
+                (2 * RECORD as u64).to_le_bytes(),
+            );
+        }
+    }
+    let diagnostics = open(&volume).diagnostics;
+    assert!(
+        matches!(
+            diagnostics[..],
+            [Diagnostic::MftMirrorTruncated { records: 2 }]
+        ),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn reports_attributes_in_forms_that_ntfs_never_writes() {
+    let model = open(&fresh());
+    let with_file = |attributes: &[Vec<u8>]| {
+        let mut volume = fresh();
+        write(
+            &mut volume,
+            record_offset(&model, SPARE),
+            &file_record(SPARE, 0, attributes),
+        );
+        open(&volume)
+    };
+
+    // A name moved out of its record, where no one looks for names: whatever file it names,
+    // hiberfil.sys included, has gone missing.
+    let unnamed = with_file(&[
+        standard_information(),
+        non_resident(0x30, false, 0..1, &[0x21, 0x01, 0xB8, 0x0B], [4096; 3]),
+        resident(0x80, b"HIBR\0\0\0\0"),
+    ]);
+    assert!(
+        matches!(
+            unnamed.diagnostics[..],
+            [Diagnostic::MalformedAttribute {
+                record: SPARE,
+                ty: AttrType::FILE_NAME
+            }]
+        ),
+        "{:?}",
+        unnamed.diagnostics
+    );
+    assert_eq!(unnamed.hibernation, Hibernation::Unknown);
+
+    // Two resident streams answering to one name: the first is kept.
+    let twice = with_file(&[
+        standard_information(),
+        file_name(file_ref(ROOT, 5), "twice"),
+        resident(0x80, b"first"),
+        resident(0x80, b"second"),
+    ]);
+    assert!(
+        matches!(
+            twice.diagnostics[..],
+            [Diagnostic::DuplicateStream {
+                record: SPARE,
+                ty: AttrType::DATA
+            }]
+        ),
+        "{:?}",
+        twice.diagnostics
+    );
+    let file = find(&twice, "twice");
+    assert_eq!(file.streams.len(), 1);
+    assert!(matches!(&file.streams[0].content, Content::Resident(data) if **data == *b"first"));
 }
 
 #[test]
@@ -1283,6 +1584,30 @@ fn reports_streams_that_the_volume_cannot_hold() {
         ),
         "{diagnostics:?}"
     );
+}
+
+#[test]
+fn refuses_runs_that_are_out_of_order() {
+    let volume = fresh();
+    let model = open(&volume);
+    // A second run that starts over at VCN 0, as no decoded runlist does but a caller's might.
+    let run = |clusters| Run {
+        vcn: 0,
+        lcn: Some(3000),
+        clusters,
+    };
+    let stream = Stream {
+        content: Content::NonResident(NonResident {
+            runs: vec![run(2), run(1)],
+            allocated_size: 3 * CLUSTER as u64,
+            data_size: 3 * CLUSTER as u64,
+            initialized_size: 3 * CLUSTER as u64,
+            compression_unit: 0,
+        }),
+        ..model.file(0).unwrap().streams[0].clone()
+    };
+    let read = read_stream(&volume, &model.boot, &stream);
+    assert!(matches!(read, Err(Error::Unmapped { vcn: 2 })), "{read:?}");
 }
 
 #[test]

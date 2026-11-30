@@ -22,7 +22,7 @@ pub enum Error {
     #[error("stream is encrypted")]
     Encrypted,
     #[error("unsupported compression unit of 2^{0} clusters")]
-    CompressionUnit(u16),
+    CompressionUnit(u8),
     #[error("NTFS defines no compression for {0}-byte clusters")]
     CompressedClusterSize(u32),
     #[error("compression unit at VCN {vcn} stores clusters after a hole")]
@@ -54,12 +54,16 @@ pub enum Diagnostic {
     MftMirrorMismatch { record: u64 },
     #[error("$MFTMirr copy of record {record} cannot be compared: {error}")]
     MftMirrorUnreadable { record: u64, error: Error },
+    #[error("$MFTMirr holds only {records} of the four records it must mirror")]
+    MftMirrorTruncated { records: u64 },
     #[error("MFT record {record} is unreadable: {error}")]
     UnreadableRecord { record: u64, error: Error },
     #[error("MFT record {record} is damaged: {error}")]
     DamagedRecord { record: u64, error: RecordError },
     #[error("MFT record {record} is allocated in $MFT's bitmap but holds no live record")]
     MissingRecord { record: u64 },
+    #[error("MFT record {record} is in use but free in $MFT's bitmap")]
+    UnallocatedRecord { record: u64 },
     #[error("$MFT is cut short: only its first {records} records can be scanned")]
     TruncatedMft { records: u64 },
     #[error("MFT record {record}: attribute {ty} is malformed")]
@@ -110,7 +114,9 @@ impl Diagnostic {
             Self::UnreadableRecord { .. }
             | Self::DamagedRecord { .. }
             | Self::MissingRecord { .. }
-            | Self::TruncatedMft { .. } => true,
+            | Self::TruncatedMft { .. }
+            // What it holds, a `$FILE_NAME` perhaps, reached no file.
+            | Self::OrphanExtension { .. } => true,
             Self::MalformedAttribute { ty, .. } | Self::UnmatchedListEntry { ty, .. } => naming(ty),
             // A stretch of `$MFT` itself, or an attribute list that could not be followed.
             Self::UnreadableStream { record, ty, .. } => {
@@ -158,6 +164,8 @@ pub enum IndexError {
     Truncated,
     #[error("the index bitmap ends before the block")]
     Unlisted,
+    #[error("the index bitmap does not store a bit for every block")]
+    Unstored,
     #[error("malformed index entries")]
     Malformed,
 }

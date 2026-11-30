@@ -3,7 +3,7 @@
 use crate::{BlockReader, BootSector, Content, Error, NonResident, Run, Stream, lznt1};
 
 /// Windows only ever compresses in units of 2^4 clusters.
-const COMPRESSION_UNIT: u16 = 4;
+const COMPRESSION_UNIT: u8 = 4;
 
 /// Reads a whole stream into memory.
 pub fn read_stream(
@@ -105,7 +105,7 @@ fn read_plain(
         let run = data
             .runs
             .get(index)
-            .filter(|run| run.vcn <= vcn)
+            .filter(|run| run.vcn <= vcn && vcn < run.vcn + run.clusters)
             .ok_or(unmapped)?;
         let skip = pos - run.vcn * cluster;
         let len = (run.clusters.saturating_mul(cluster) - skip).min(buf.len() as u64) as usize;

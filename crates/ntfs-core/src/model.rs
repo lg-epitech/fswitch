@@ -67,7 +67,7 @@ pub struct VolumeModel {
     pub logfile: Option<LogFileState>,
     pub hibernation: Hibernation,
     pub diagnostics: Vec<Diagnostic>,
-    /// Bytes that the `$LogFile` restart pages span.
+    /// Bytes that the `$LogFile` restart pages span, or could span in a journal without any.
     restart_len: u64,
 }
 

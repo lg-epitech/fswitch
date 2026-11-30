@@ -95,9 +95,9 @@ impl ClusterBitmap {
 
 /// Whether the first `len` bytes of `stream` are all stored on the volume as they read.
 ///
-/// Holes and bytes past the valid data length read as zeroes, which in this map would pass
-/// allocated clusters off as free.
-fn is_stored(stream: &Stream, len: u64, cluster: u64) -> bool {
+/// Holes and bytes past the valid data length read as zeroes, which in a bitmap would pass
+/// whatever it tracks off as free.
+pub(crate) fn is_stored(stream: &Stream, len: u64, cluster: u64) -> bool {
     if stream.compressed || stream.encrypted || stream.sparse {
         return false;
     }
