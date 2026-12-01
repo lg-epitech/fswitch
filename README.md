@@ -6,16 +6,20 @@ Linux command-line tools for NTFS volumes. Inspect, audit, search, measure, and 
 
 ## Install
 
-Requires Rust 1.88 or newer. Once published on crates.io:
+Requires Rust 1.88 or newer:
 
 ```sh
 cargo install fswitch
+sudo install -m 755 ~/.cargo/bin/fswitch /usr/local/bin/fswitch
 ```
 
-Or straight from the repository:
+`sudo` strips `~/.cargo/bin` from `PATH` on most Linux distributions, so installing a copy into `/usr/local/bin` lets `sudo fswitch ...` work directly. If you prefer not to copy it, invoke it with `sudo "$(which fswitch)" ...`.
+
+To install from git instead:
 
 ```sh
 cargo install --git https://github.com/lg-epitech/fswitch
+sudo install -m 755 ~/.cargo/bin/fswitch /usr/local/bin/fswitch
 ```
 
 Or build from a local clone:
@@ -24,7 +28,7 @@ Or build from a local clone:
 git clone https://github.com/lg-epitech/fswitch
 cd fswitch
 cargo build --release
-# binary at ./target/release/fswitch
+sudo install -m 755 target/release/fswitch /usr/local/bin/fswitch
 ```
 
 The read-only commands have no runtime dependencies. `fswitch migrate` uses standard Linux tools that are usually already installed: `e2fsck`, `debugfs`, and `tune2fs` (`e2fsprogs`), plus `blkid` and `wipefs` (`util-linux`).
