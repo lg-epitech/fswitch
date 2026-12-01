@@ -43,19 +43,20 @@ Three independent council members (**Claude Opus 5.5**, **GPT-6.2 Astra**, **Gem
 |---|---|---|
 | **Pre-evacuating colliding clusters inside NTFS** | **Rejected (3–0)** | Mutating live `$MFT`/`$Bitmap` before cutover breaks zero-NTFS-writes safety; `$Boot` + backup VBR remain immovable anyway. Relocating collisions into NTFS free space for ext4 achieves the same result without touching NTFS. |
 | **Dual-Index Coexistence & O(1) Switch-Back** | **Adopted as Dual-Index Probation (DIP)** | Marking both `/.fswitch/ntfs-anchor` and all migrated inodes `EXT4_IMMUTABLE_FL` enforces **Invariant P** (`NTFS_allocated ⊆ ext4_allocated`) in the kernel, enabling bit-exact millisecond rollback with zero external storage. |
-| **Pure-Rust `fswitch-ext4-synth` vs `libext2fs` FFI** | **Pure-Rust write-once `fswitch-ext4-synth` (2–1)** | Safety by construction (complete write set validated before any `pwrite`), exact `flex_bg` inode-table/backup placement, single static musl binary, and true triple-implementation verification (`fswitch-ext4-synth` → C `e2fsck` → kernel `ext4`). Stock `e2fsprogs` (`tune2fs`, `e2fsck`) handles journaling and HTree directories at `finalize`. *(GPT Astra preferred guarded `libext2fs`; mitigated via M1 sparse-image + overlay CI suite.)* |
+| **Pure-Rust `ext4_synth` vs `libext2fs` FFI** | **Pure-Rust write-once `ext4_synth` (2–1)** | Safety by construction (complete write set validated before any `pwrite`), exact `flex_bg` inode-table/backup placement, single static musl binary, and true triple-implementation verification (`ext4_synth` → C `e2fsck` → kernel `ext4`). Stock `e2fsprogs` (`tune2fs`, `e2fsck`) handles journaling and HTree directories at `finalize`. *(GPT Astra preferred guarded `libext2fs`; mitigated via M1 sparse-image + overlay CI suite.)* |
 | **Btrfs vs Ext4 target** | **Ext4 flagship (3–0)** | Fills the real tooling gap; shares the fast Rust NTFS core; `ntfs2btrfs` already covers Btrfs. |
 
 ---
 
-## 3. Workspace & Crate Architecture
+## 3. Crate Architecture
 
-Pure parsing, planning, and ext4 serialization crates use `#![forbid(unsafe_code)]` and operate on abstract `BlockReader` / `BlockSink` traits so 100% of logic runs deterministically on in-memory buffers, sparse files, and fuzzers.
+`fswitch` is a single Cargo package: a library whose modules are the layers below, and the `fswitch` binary on top of it. The parsing, planning, and ext4 serialization modules are `#[forbid(unsafe_code)]` and operate on abstract `BlockReader` / `BlockSink` traits so 100% of their logic runs deterministically on in-memory buffers, sparse files, and fuzzers. The crate as a whole denies `unsafe`, and only `migrate::sys` allows it.
 
 ```text
 fswitch/
-├── crates/
-│   ├── fswitch-ntfs-core/  # #![forbid(unsafe_code)] Tolerant, streaming read-only NTFS engine
+├── src/
+│   ├── lib.rs              # #![deny(unsafe_code)] Declares the modules below
+│   ├── ntfs_core/          # #[forbid(unsafe_code)] Tolerant, streaming read-only NTFS engine
 │   │   ├── boot.rs         # Primary & backup $Boot BPB parser + geometry validator
 │   │   ├── mft.rs          # Runlist-ordered bulk $MFT reader, USA fixup validation,
 │   │   │                   # $ATTRIBUTE_LIST stitching, $DATA/$FILE_NAME/$SI/$REPARSE/$EA, LZNT1
@@ -63,20 +64,20 @@ fswitch/
 │   │   ├── index.rs        # $I30 ($INDEX_ROOT / $INDEX_ALLOCATION) directory verifier
 │   │   ├── logfile.rs      # $LogFile RSTR/RCRD clean-shutdown check, $Volume flags, hiberfil check
 │   │   └── model.rs        # Canonical VolumeModel IR + volume fingerprint (BLAKE3)
-│   ├── fswitch-ntfs-ops/   # #![forbid(unsafe_code)] Problem 1: audit, find, du, inspect, salvage
+│   ├── ntfs_ops/           # #[forbid(unsafe_code)] Problem 1: audit, find, du, inspect, salvage
 │   │   ├── audit.rs        # Sweeping-interval cross-link/bitmap auditor + conversion triage
 │   │   ├── query.rs        # Unmounted fast find / du / ls / inspect (NDJSON + human)
 │   │   └── salvage.rs      # LBA-sorted tolerant extractor + $MFTMirr fallback + lost+found
-│   ├── fswitch-ext4-plan/  # #![forbid(unsafe_code)] Pure deterministic VolumeModel → Plan / Refusals
+│   ├── ext4_plan/          # #[forbid(unsafe_code)] Pure deterministic VolumeModel → Plan / Refusals
 │   │   ├── geometry.rs     # Block groups, inodes_per_group fitting, sparse_super2 group picker
 │   │   ├── place.rs        # Collision detection, resident/VDL allocation, Invariant P anchor builder
 │   │   └── budget.rs       # Exact reporting: staged, relocated, source-overwritten, undo bytes
-│   ├── fswitch-ext4-synth/ # #![forbid(unsafe_code)] Narrow write-once ext4 emitter (~1.5–2k LOC)
+│   ├── ext4_synth/         # #[forbid(unsafe_code)] Narrow write-once ext4 emitter (~1.5–2k LOC)
 │   │   ├── super_gd.rs     # ext4_super_block + 64-byte ext4_group_desc + CRC32C
 │   │   ├── inode.rs        # 256-byte ext4_inode (zeroed tables, ns timestamps, i_crtime, +i flag)
 │   │   ├── extent.rs       # Bottom-up extent trees (split >32,768 blocks, UNWRITTEN past VDL)
 │   │   └── dir.rs          # Linear directory blocks + metadata_csum tail, hard links, fast symlinks
-│   ├── fswitch-migrate/    # Linux storage orchestration (O_EXCL, write-guard, dm-linear, commit)
+│   ├── migrate/            # Linux storage orchestration (O_EXCL, write-guard, dm-linear, commit)
 │   │   ├── device.rs       # BlockDevice/OsDevice (root, mountinfo, O_EXCL), disk guardrails, CommitShield
 │   │   ├── guard.rs        # 50-LOC runtime write-guard: enforces writes ⊆ (NTFS_free \ H), no discard
 │   │   ├── preview.rs      # R/O dm-linear assembly, e2fsck -fn, blkid/wipefs, dumpe2fs, FIEMAP/BLAKE3
@@ -86,8 +87,10 @@ fswitch/
 │   │   ├── commit.rs       # 5-step ordered barrier, partition-type update, recover, rollback, finalize
 │   │   ├── sys.rs          # The crate's only `unsafe`: geteuid, sigprocmask, mlock, FIEMAP
 │   │   └── snapshot.rs     # (v2) Optional dm-snapshot + snapshot-merge (--probation=snapshot)
-│   └── fswitch/            # Single static CLI binary (exit codes: 0 ok, 1 warn, 2 corrupt or commit, rollback or finalize interrupted, 3 refused with zero writes)
-└── testkit/                # (dev-only) mkntfs/Windows fixtures, corruption injector, dm-log-writes harness
+│   ├── main.rs             # Single static CLI binary (exit codes: 0 ok, 1 warn, 2 corrupt or commit, rollback or finalize interrupted, 3 refused with zero writes)
+│   └── cli/                # What the commands do: NTFS reports, source/target detection, migrate steps
+└── tests/                  # Integration tests, one file per layer plus the binary from the outside
+    └── common/             # mkntfs/Windows fixtures, corruption injector, dm-log-writes harness
 ```
 
 **I/O model:** Plain `pread` with multi-MiB aligned sequential reads along `$MFT`'s runlist plus `rayon` parallel record parsing. Defer `io_uring` unless benchmarks on fragmented NVMe MFTs prove syscall overhead is the bottleneck.
@@ -106,7 +109,7 @@ fswitch/
 | `fswitch audit <dev> [--json]` | Full structural check in one sequential `$MFT` pass + sorted-interval sweep (memory $O(\text{extents})$, independent of volume TB): detects USA fixup mismatches, `$MFTMirr` divergence, `$Bitmap` vs runlist leaks/unmarked allocations, cross-linked clusters (naming all claiming files), `$I30` vs parent-ref orphans/cycles, `$BadClus` mapped to exact filenames, and conversion blockers. |
 | `fswitch find <dev> [filters]` / `fswitch du` / `fswitch inspect <dev> <path\|#mft>` | Unmounted MFT query engine (glob, size, mtime, extension; instant directory size tree; raw MFT record + attribute + runlist + physical byte-offset dump). Reconstructs paths directly from `$FILE_NAME` parent refs — works even when `$I30` directory B+ trees are damaged. |
 | `fswitch salvage <dev> --out <dir> [--skip-bad-sectors]` | Tolerant read-only extraction. Falls back to `$MFTMirr` for records `0..3`, recovers orphans to `lost+found/`, decodes LZNT1, respects sparse holes and VDL zero-tails, **sorts extraction by physical LCN** for sequential HDD/failing-drive reads, and logs exact unreadable byte ranges rather than silently substituting zeroes. |
-| `fswitch migrate plan <dev> [--json]` | Runs the full `fswitch-ext4-plan` solver without writing a byte. Reports exact eligibility/refusals, bytes staged, payload bytes relocated, source-owned bytes overwritten at commit, anchor overhead, and free-space margin. |
+| `fswitch migrate plan <dev> [--json]` | Runs the full `ext4_plan` solver without writing a byte. Reports exact eligibility/refusals, bytes staged, payload bytes relocated, source-owned bytes overwritten at commit, anchor overhead, and free-space margin. |
 
 ### Benchmark Discipline (`M0` Gate)
 
@@ -120,7 +123,7 @@ Every performance claim is measured on reproducible cold-cache images (both cont
 
 ### 5.1 Disk Partitioning & Invariant P
 
-Let $U$ be the set of all 4 KiB blocks in the NTFS volume (`cluster_size >= 4096 && cluster_size % 4096 == 0`). `fswitch-ext4-plan` partitions $U$ into strictly disjoint sets:
+Let $U$ be the set of all 4 KiB blocks in the NTFS volume (`cluster_size >= 4096 && cluster_size % 4096 == 0`). `ext4_plan` partitions $U$ into strictly disjoint sets:
 
 ```text
 +--------------------+--------------------------------------------------------------------+
@@ -146,7 +149,7 @@ Let $U$ be the set of all 4 KiB blocks in the NTFS volume (`cluster_size >= 4096
 > **Invariant P (Dual-Index Probation):** Throughout staging and probation, **every cluster NTFS considers allocated** (conservatively: `$Bitmap ∪ all MFT runlists ∪ $BadClus`) is owned by an ext4 inode marked **`EXT4_IMMUTABLE_FL`** (either a migrated file in $A_{\text{shared}}$ or `/.fswitch/ntfs-anchor` in $A_{\text{pin}}$).  
 > Consequently, `NTFS_allocated ⊆ ext4_allocated`. The Linux kernel itself forbids writing, truncating, unlinking, renaming, hole-punching, or defragmenting any immutable inode (`-EPERM`), and any newly created files can only allocate blocks from `ext4_free ⊆ NTFS_free`.
 
-### 5.2 Synthesized Ext4 Feature Profile (`fswitch-ext4-synth`)
+### 5.2 Synthesized Ext4 Feature Profile (`ext4_synth`)
 
 Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 
@@ -196,9 +199,9 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 
 ### 5.5 Verification Gate (Mandatory Before Any NTFS-Owned Byte Is Touched)
 
-Before touching $H$, all staging writes target strictly `(NTFS_free \ H)`, enforced both by construction in `fswitch-ext4-plan` and by the 50-LOC runtime write-guard (which also rejects `BLKDISCARD`/TRIM). The proposed `Block 0..GDT_END` and wiped backup VBR are written to a small staging file.
+Before touching $H$, all staging writes target strictly `(NTFS_free \ H)`, enforced both by construction in `ext4_plan` and by the 50-LOC runtime write-guard (which also rejects `BLKDISCARD`/TRIM). The proposed `Block 0..GDT_END` and wiped backup VBR are written to a small staging file.
 
-`fswitch-migrate` then assembles a **read-only `dm-linear` preview device** (`blockdev --setro`) mapping $H$ from the staging file and all remaining blocks 1:1 from the raw partition, and requires **every gate to pass**:
+`migrate` then assembles a **read-only `dm-linear` preview device** (`blockdev --setro`) mapping $H$ from the staging file and all remaining blocks 1:1 from the raw partition, and requires **every gate to pass**:
 
 1. **`e2fsck -fn /dev/mapper/<preview>`** exits `0` (independent C structural check).
 2. **`blkid -p`** and **`wipefs -n`** each report **exactly one** unambiguous signature: `ext4`.
@@ -206,7 +209,7 @@ Before touching $H$, all staging writes target strictly `(NTFS_free \ H)`, enfor
 4. **Kernel read-only mount** (`mount -t ext4 -o ro,noload`) succeeds and matches the `VolumeModel` manifest:
    - Every path, file type, logical size, hard-link group, and timestamp matches.
    - **100% normalized FIEMAP interval check** on untouched files (accounting for run splitting/coalescing) proves physical LBAs match NTFS runlists 1:1, and every VDL-truncated tail reports `FIEMAP_EXTENT_UNWRITTEN`.
-   - **100% BLAKE3 content hash comparison** (independent read from kernel ext4 vs `fswitch-ntfs-core`) for every relocated, resident, decompressed, and VDL-truncated file, plus 1% random sample of untouched files (`--verify=full` hashes 100%).
+   - **100% BLAKE3 content hash comparison** (independent read from kernel ext4 vs `ntfs_core`) for every relocated, resident, decompressed, and VDL-truncated file, plus 1% random sample of untouched files (`--verify=full` hashes 100%).
 5. **Source fingerprint re-check:** Re-hash VBR, `$MFT`, `$Bitmap`, `$LogFile` restart area, and `$Volume` flags; abort if anything changed since `PLANNED`.
 
 Any gate failure tears down the preview and exits cleanly with **NTFS 100% untouched**.
@@ -256,9 +259,9 @@ Instead, `fswitch` delivers **zero bulk data movement with a seconds-scale cutov
 
 ---
 
-## 7. Verification & Crash-Consistency Strategy (`testkit`)
+## 7. Verification & Crash-Consistency Strategy (`tests/`)
 
-1. **Differential Oracle Testing (`M0`):** Compare `fswitch-ntfs-core` parses against `ntfs-3g`, kernel `ntfs3`, and the existing `ntfs` crate across `mkntfs` images, **real Windows-formatted reference images** (MFT at LCN 786432, MFT zone, `$UsnJrnl`, WOF, ADS), and deliberately corrupted fixtures (broken USA fixups, cross-links, stale `$Bitmap`, torn `$I30`, active `hiberfil.sys`).
+1. **Differential Oracle Testing (`M0`):** Compare `ntfs_core` parses against `ntfs-3g`, kernel `ntfs3`, and the existing `ntfs` crate across `mkntfs` images, **real Windows-formatted reference images** (MFT at LCN 786432, MFT zone, `$UsnJrnl`, WOF, ADS), and deliberately corrupted fixtures (broken USA fixups, cross-links, stale `$Bitmap`, torn `$I30`, active `hiberfil.sys`).
 2. **Fuzzing (`M0`):** `cargo-fuzz` targets on `$Boot`, `$MFT` record/fixup decoder, runlist decoder, `$ATTRIBUTE_LIST`, and LZNT1.
 3. **Sparse-Image + Overlay CI Gate (`M1`):** Before touching real block devices, synthesize ext4 into sparse overlay images covering: occupied Group 0 GDTs, heavily fragmented free space, partial last block groups, deep multi-level extent trees, VDL-truncated files, and multi-TiB sparse images (`64bit` GDT). Assert `e2fsck -fn == 0`, kernel R/O mount, FIEMAP + BLAKE3 parity, and `dumpe2fs` Invariant P.
 4. **Power-Loss Replay Suite (`M3` Release Blocker):** Run `convert`, `rollback`, and `recover` over Linux **`dm-log-writes`**. Replay every flush-delimited write prefix (including mid-GDT, mid-Block-0, and mid-VBR-wipe interruptions, plus torn undo records and wrong-device checks) and assert that recovery unconditionally converges to either byte-exact NTFS or verified ext4.
@@ -269,9 +272,9 @@ Instead, `fswitch` delivers **zero bulk data movement with a seconds-scale cutov
 
 | Milestone | Deliverable | Est. Size | Exit Gate |
 |---|---|---:|---|
-| **M0 — Native NTFS Suite** | `fswitch-ntfs-core` + `fswitch-ntfs-ops` + `fswitch` (`info`, `audit`, `find`, `du`, `inspect`, `salvage`). 100% read-only. | ~3–4k LOC | Differential suite + corruption fixtures + cold-cache MFT benchmarks. |
-| **M1 — Ext4 Planner & Pure-Rust Synthesizer** | `fswitch-ext4-plan` + `fswitch-ext4-synth` + `fswitch migrate plan`. Image-file + overlay synthesis & verification. | ~2.5–3k LOC | Fragmented & multi-TiB sparse image CI passing `e2fsck -fn`, kernel mount, FIEMAP, `dumpe2fs` Invariant P. |
-| **M2 — Device Staging & Preview Gate** | `fswitch-migrate` (`O_EXCL`, write-guard, R/O `dm-linear` preview, `blkid`/`wipefs`, BLAKE3 gate). | ~1.5k LOC | Loopback device end-to-end verification with zero source overwrites. |
+| **M0 — Native NTFS Suite** | `ntfs_core` + `ntfs_ops` + `fswitch` (`info`, `audit`, `find`, `du`, `inspect`, `salvage`). 100% read-only. | ~3–4k LOC | Differential suite + corruption fixtures + cold-cache MFT benchmarks. |
+| **M1 — Ext4 Planner & Pure-Rust Synthesizer** | `ext4_plan` + `ext4_synth` + `fswitch migrate plan`. Image-file + overlay synthesis & verification. | ~2.5–3k LOC | Fragmented & multi-TiB sparse image CI passing `e2fsck -fn`, kernel mount, FIEMAP, `dumpe2fs` Invariant P. |
+| **M2 — Device Staging & Preview Gate** | `migrate` (`O_EXCL`, write-guard, R/O `dm-linear` preview, `blkid`/`wipefs`, BLAKE3 gate). | ~1.5k LOC | Loopback device end-to-end verification with zero source overwrites. |
 | **M3 — Commit, DIP Rollback & Finalize (`v1.0`)** | Ordered 5-step commit, dual undo record, `recover`, `rollback`, `finalize`. | ~1.5k LOC | Full `dm-log-writes` power-loss prefix replay suite passing 100%. |
 | **v1.1** | Inline LZNT1 decompression, ADS → `user.ntfs.ads.*` xattrs, R/O `dm-linear` read availability during staging. | ~1k LOC | Regression suite on compressed/ADS Windows images. |
 | **v2.0** | `--probation=snapshot` (`dm-snapshot` + `snapshot-merge` for multi-day R/W probation), WOF decompression, surgical undo-logged `fswitch repair` (verified `$Boot`/`$MFTMirr`/`$Bitmap`). | ~2k LOC | Crash-replay tests across reboot-resumed `snapshot-merge`. |

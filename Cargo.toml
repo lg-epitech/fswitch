@@ -1,29 +1,28 @@
-[workspace]
-resolver = "3"
-members = [
-    "crates/fswitch",
-    "crates/fswitch-ext4-plan",
-    "crates/fswitch-ext4-synth",
-    "crates/fswitch-migrate",
-    "crates/fswitch-ntfs-core",
-    "crates/fswitch-ntfs-ops",
-    "testkit",
-]
-
-[workspace.package]
+[package]
+name = "fswitch"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/lg-epitech/fswitch"
 readme = "README.md"
+description = "Native NTFS tooling for Linux: inspect, audit, search and salvage without mounting, and convert to ext4 in place"
+keywords = ["ntfs", "ext4", "filesystem", "recovery", "migration"]
+categories = ["command-line-utilities", "filesystem"]
 publish = true
 
-[workspace.dependencies]
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "fswitch"
+path = "src/main.rs"
+
+[dependencies]
 # `pure` keeps the build free of C and assembly, as the single static binary requires.
 blake3 = { version = "1", features = ["pure"] }
 clap = { version = "4", features = ["derive"] }
-# For `fswitch-migrate` alone, which is where the system calls are that std has no wrapper for.
+# For `migrate::sys` alone, which is where the system calls are that std has no wrapper for.
 libc = "0.2"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
@@ -33,13 +32,13 @@ thiserror = "2"
 
 # Checksums over every block group of a volume of many TiB, as the tests have one, take
 # the better part of a minute unoptimized.
-[profile.dev.package.fswitch-ext4-synth]
-opt-level = 2
+[profile.test]
+opt-level = 1
 
-[workspace.lints.rust]
+[lints.rust]
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 
-[workspace.lints.clippy]
+[lints.clippy]
 dbg_macro = "warn"
 todo = "warn"

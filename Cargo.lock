@@ -192,68 +192,13 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 name = "fswitch"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
- "fswitch-ext4-plan",
- "fswitch-migrate",
- "fswitch-ntfs-core",
- "fswitch-ntfs-ops",
- "serde",
- "serde_json",
- "testkit",
-]
-
-[[package]]
-name = "fswitch-ext4-plan"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "fswitch-ntfs-core",
- "fswitch-ntfs-ops",
- "serde",
-]
-
-[[package]]
-name = "fswitch-ext4-synth"
-version = "0.1.0"
-dependencies = [
- "fswitch-ext4-plan",
- "fswitch-ntfs-core",
- "fswitch-ntfs-ops",
- "testkit",
-]
-
-[[package]]
-name = "fswitch-migrate"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "fswitch-ext4-plan",
- "fswitch-ext4-synth",
- "fswitch-ntfs-core",
- "fswitch-ntfs-ops",
  "libc",
  "rayon",
  "serde",
- "testkit",
+ "serde_json",
  "thiserror",
-]
-
-[[package]]
-name = "fswitch-ntfs-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "rayon",
- "thiserror",
-]
-
-[[package]]
-name = "fswitch-ntfs-ops"
-version = "0.1.0"
-dependencies = [
- "fswitch-ntfs-core",
- "serde",
- "testkit",
 ]
 
 [[package]]
@@ -400,13 +345,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "testkit"
-version = "0.1.0"
-dependencies = [
- "fswitch-ntfs-core",
 ]
 
 [[package]]
