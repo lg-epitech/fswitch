@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::{fs, iter, str};
 
-use fswitch::ntfs_core::{AttrType, BlockReader, Content, MemReader, Run, VolumeModel};
+use fswitch::ext4_plan::{PlanOptions, Refusal, plan};
+use fswitch::ntfs_core::{
+    AttrType, BlockReader, Content, Hibernation, MemReader, Run, VolumeModel,
+};
 use fswitch::ntfs_ops::{
     BadRange, Claimant, DuEntry, Feature, FindFilter, InspectTarget, Issue, Kind, PathIndex,
     SalvageOptions, SalvageReport, Severity, SkipReason, Summary, audit, du, find, info, inspect,
@@ -19,9 +22,9 @@ use fswitch::ntfs_ops::{
 
 use crate::common::{
     BadSectors, CLUSTER, LABEL, Populated, ROOT, attribute_offset, cloud, compressed,
-    directory_record, file_name, file_record, file_ref, first_run, index_root, install, mark_bad,
-    mkntfs, named, non_resident, ntfscp, open, pattern, put, record_offset, resident, small_file,
-    standard_information, stream_offset, symlink, tool, utf16, write,
+    directory_record, ea, file_name, file_record, file_ref, first_run, index_root, install,
+    mark_bad, mkntfs, named, non_resident, ntfscp, open, pattern, put, record_offset, resident,
+    rewrite, small_file, standard_information, stream_offset, symlink, tool, utf16, write,
 };
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -499,15 +502,28 @@ fn tells_what_a_conversion_cannot_carry_over() {
         [
             (Severity::Blocker, Feature::Encrypted, "/secret.txt".into()),
             (Severity::Blocker, Feature::Name, "/a/b".into()),
+            // A conversion refuses the stream unless it is told to leave it out, and an
+            // audit says so of the conversion that is told nothing.
             (
-                Severity::Info,
+                Severity::Blocker,
                 Feature::ZoneIdentifier,
                 "/download.exe".into()
             ),
             (Severity::Info, Feature::AbsoluteLink, "/junction".into()),
         ]
     );
-    assert_eq!((report.summary.blockers, report.summary.info), (2, 2));
+    assert_eq!((report.summary.blockers, report.summary.info), (3, 1));
+    let zone = report.findings.iter().find(|finding| {
+        matches!(
+            finding.issue,
+            Issue::Unsupported {
+                feature: Feature::ZoneIdentifier,
+                ..
+            }
+        )
+    });
+    let zone = &zone.unwrap().message;
+    assert!(zone.contains("--drop-zone-identifier"), "{zone}");
 
     // Salvage has no such qualms, except about what it cannot read or will not follow.
     let (report, extracted) = extract(&volume, "ops-unsupported", false);
@@ -529,6 +545,180 @@ fn tells_what_a_conversion_cannot_carry_over() {
             ("/junction", SkipReason::ReparsePoint)
         ]
     );
+}
+
+/// What an audit says is in a conversion's way is what a plan refuses the volume for: the
+/// same files, counted the same way, under the same names.
+#[test]
+fn audit_and_plan_agree_on_what_is_in_the_way_of_a_conversion() {
+    let image = scratch("ops-blockers.img");
+    common::fresh(&image);
+    // What only a mode in `$LXMOD` tells from a regular file, as WSL 1 and the kernel's
+    // ntfs3 leave a socket, a FIFO and the two kinds of device node.
+    let special = [
+        ("socket", 0o140_755),
+        ("fifo", 0o010_644),
+        ("null", 0o020_666),
+        ("disk", 0o060_660),
+    ];
+    let plain = ["dir", "dangling", "lost+found", ".fswitch", "setup.exe"];
+    for name in special.iter().map(|(name, _)| name).chain(&plain) {
+        ntfscp(&image, name, None, b"");
+    }
+    // The name of the stream is told from any other whatever its case.
+    let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    ntfscp(&image, "setup.exe", Some("zone.identifier"), zone);
+    ntfscp(
+        &image,
+        "kept.txt",
+        None,
+        b"nothing is the matter with this one",
+    );
+
+    let mut volume = MemReader(fs::read(&image).unwrap());
+    let model = open(&volume);
+    for (name, mode) in special {
+        rewrite(&mut volume, &model, name, |attributes| {
+            attributes.push(ea(&[("$LXUID", 1000), ("$LXMOD", mode)]));
+        });
+    }
+    // A link to nowhere that a path could name: a WSL symlink whose target holds a NUL.
+    rewrite(&mut volume, &model, "dangling", |attributes| {
+        let target = b"a\0b";
+        let value = [
+            &0xA000_001Du32.to_le_bytes()[..],
+            &(4 + target.len() as u16).to_le_bytes(),
+            &[0, 0, 2, 0, 0, 0],
+            target,
+        ];
+        attributes.push(resident(0xC0, "", &value.concat()));
+    });
+    // A directory that holds one name twice, a directory that EFS has marked, which only
+    // its attributes say, and a link that is a directory with something in it.
+    let dir = named(&model, "dir");
+    let dir = file_ref(dir.record, dir.sequence);
+    let (vault, junction) = (file_ref(18, 1), file_ref(19, 1));
+    let children = [(file_ref(16, 1), "twice"), (file_ref(17, 1), "twice")];
+    let children = [&children[..], &[(vault, "vault"), (junction, "junction")]].concat();
+    let root = file_ref(ROOT, 5);
+    let mut marked = vec![0; 48];
+    marked[33] = 0x40;
+    let vault = [
+        resident(0x10, "", &marked),
+        file_name(dir, "vault"),
+        index_root(vault, &[]),
+    ];
+    let within = [
+        standard_information(),
+        file_name(dir, "junction"),
+        index_root(junction, &[(file_ref(20, 1), "inside")]),
+        symlink("\\??\\D:\\"),
+    ];
+    let mut directories = [file_record(18, 0, &vault), file_record(19, 0, &within)];
+    for directory in &mut directories {
+        directory[22] |= 2;
+    }
+    let [vault, within] = directories;
+    let records = [
+        directory_record(dir, root, "dir", &children),
+        small_file(16, dir, "twice", b"one"),
+        small_file(17, dir, "twice", b"and the other"),
+        vault,
+        within,
+        small_file(20, junction, "inside", b"what the link holds"),
+    ];
+    for record in records {
+        install(&mut volume, &model, &record);
+    }
+    fs::write(&image, &volume.0).unwrap();
+
+    let model = open(&volume);
+    let index = PathIndex::build(&model);
+    let report = audit(&volume, &model, &index);
+    // Nothing is wrong with the volume, so that a plan gets as far as its files.
+    let summary = report.summary;
+    assert_eq!(
+        (summary.corruptions, summary.warnings),
+        (0, 0),
+        "{:#?}",
+        report.findings
+    );
+    let found = |severity| {
+        let findings = report.findings.iter();
+        let found = findings.filter(move |finding| finding.severity == severity);
+        found.map(|finding| match &finding.issue {
+            Issue::Unsupported {
+                feature,
+                files,
+                examples,
+                ..
+            } => {
+                let mut examples = examples.clone();
+                examples.sort();
+                (*feature, *files, examples.join(" "))
+            }
+            issue => panic!("{issue:?}"),
+        })
+    };
+    let blockers: Vec<_> = found(Severity::Blocker).collect();
+    let expected = [
+        (Feature::Encrypted, 1, "/dir/vault"),
+        (Feature::DuplicateName, 1, "/dir/twice"),
+        (Feature::ReservedName, 2, "/.fswitch /lost+found"),
+        (Feature::Link, 2, "/dangling /dir/junction"),
+        (Feature::SpecialFile, 4, "/disk /fifo /null /socket"),
+        (Feature::ZoneIdentifier, 1, "/setup.exe"),
+    ];
+    let expected = expected.map(|(feature, files, examples)| (feature, files, examples.into()));
+    assert_eq!(blockers, expected);
+    assert_eq!(summary.blockers, 6);
+    let info: Vec<_> = found(Severity::Info).collect();
+    assert_eq!(info, [(Feature::AbsoluteLink, 1, "/dir/junction".into())]);
+
+    // A plan that is asked for nothing in particular refuses the volume for each of them,
+    // and for nothing else.
+    let refused = plan(&model, &report, &index, &PlanOptions::default()).unwrap_err();
+    let refused = refused.iter().map(|refusal| match refusal {
+        Refusal::Files {
+            blocker,
+            files,
+            examples,
+            ..
+        } => {
+            // The two have one name for what they are about, for programs too.
+            let names = [json(blocker), json(&Feature::from(*blocker))];
+            assert_eq!(names[0], names[1]);
+            let mut examples = examples.clone();
+            examples.sort();
+            (Feature::from(*blocker), *files, examples.join(" "))
+        }
+        refusal => panic!("{refusal:?}"),
+    });
+    assert_eq!(refused.collect::<Vec<_>>(), blockers);
+}
+
+fn json(value: &impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(value).unwrap()
+}
+
+#[test]
+fn tells_that_there_is_no_telling_whether_windows_is_hibernated() {
+    let mut volume = common::fresh(&scratch("ops-hibernation.img"));
+    let model = open(&volume);
+    // A header cut short of its signature proves nothing either way.
+    let hiberfil = small_file(16, file_ref(ROOT, 5), "hiberfil.sys", b"HIB");
+    install(&mut volume, &model, &hiberfil);
+    let model = open(&volume);
+    assert_eq!(model.hibernation, Hibernation::Unknown);
+    let report = audit(&volume, &model, &PathIndex::build(&model));
+    let told = report.findings.iter().any(|finding| {
+        let about = matches!(finding.issue, Issue::State) && finding.severity == Severity::Warning;
+        about
+            && finding
+                .message
+                .contains("no telling whether Windows is hibernated")
+    });
+    assert!(told, "{:#?}", report.findings);
 }
 
 #[test]

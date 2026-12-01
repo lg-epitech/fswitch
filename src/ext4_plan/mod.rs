@@ -34,6 +34,7 @@ use crate::ntfs_ops::{AuditReport, PathIndex};
 
 pub use budget::PlanBudget;
 pub use geometry::{Geometry, Group};
+pub(crate) use preflight::{Listed, Triage, triage};
 pub use refusal::{Blocker, Refusal};
 
 /// The only block size that is planned for: every cluster size that converts is a multiple.

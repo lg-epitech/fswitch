@@ -115,12 +115,12 @@ pub(crate) fn state(
         Hibernation::Inactive => None,
     });
     let cluster_size = model.boot.cluster_size;
-    if !u64::from(cluster_size).is_multiple_of(BLOCK_SIZE) {
+    let shape = Shape::of(model);
+    let span = shape.span;
+    if let Some(cluster_size) = shape.cluster_size {
         refusals.push(Refusal::ClusterSize { cluster_size });
     }
-    let span = Span::of(&model.boot);
-    if span.too_large() {
-        let bytes = span.backup_vbr_offset;
+    if let Some(bytes) = shape.too_large {
         refusals.push(Refusal::VolumeTooLarge { bytes });
     }
     let bad = bad_clusters(model);
@@ -142,6 +142,30 @@ pub(crate) fn state(
         });
     }
     refusals
+}
+
+/// What the size of a volume and of its clusters has against a conversion, whatever is on
+/// the volume.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    pub(crate) span: Span,
+    /// The size of a cluster, if it is no multiple of an ext4 block.
+    pub(crate) cluster_size: Option<u32>,
+    /// The size of the volume in bytes, if it is more than the layout has numbers for.
+    pub(crate) too_large: Option<u64>,
+}
+
+impl Shape {
+    pub(crate) fn of(model: &VolumeModel) -> Self {
+        let cluster_size = model.boot.cluster_size;
+        let span = Span::of(&model.boot);
+        Self {
+            span,
+            cluster_size: Some(cluster_size)
+                .filter(|&size| !u64::from(size).is_multiple_of(BLOCK_SIZE)),
+            too_large: span.too_large().then_some(span.backup_vbr_offset),
+        }
+    }
 }
 
 /// Everything that the ext4 filesystem holds, before any of it has a block.
@@ -229,16 +253,20 @@ impl<'m> Planned<'m> {
     }
 }
 
-/// How many there are of something, and where the first few of them are.
-#[derive(Default)]
-struct Listed {
-    count: u64,
-    examples: Vec<String>,
+/// How many there are of something, what their contents add up to, and where the first few
+/// of them are.
+#[derive(Debug, Default)]
+pub(crate) struct Listed {
+    pub(crate) count: u64,
+    /// Bytes of the unnamed `$DATA` of each, added up.
+    pub(crate) bytes: u64,
+    pub(crate) examples: Vec<String>,
 }
 
 impl Listed {
-    fn add(&mut self, path: impl FnOnce() -> String) {
+    fn add(&mut self, bytes: u64, path: impl FnOnce() -> String) {
         self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
         if self.examples.len() < EXAMPLES {
             self.examples.push(path());
         }
@@ -250,9 +278,14 @@ impl Listed {
 struct Tally(BTreeMap<Blocker, Listed>);
 
 impl Tally {
-    fn add(&mut self, blocker: Blocker, path: impl FnOnce() -> String) {
-        self.0.entry(blocker).or_default().add(path);
+    fn add(&mut self, blocker: Blocker, bytes: u64, path: impl FnOnce() -> String) {
+        self.0.entry(blocker).or_default().add(bytes, path);
     }
+}
+
+/// Bytes of the contents of `file`: its unnamed `$DATA`.
+fn contents(file: &File) -> u64 {
+    file.stream(AttrType::DATA, "").map_or(0, Stream::size)
 }
 
 /// What is carried over other than as it is, and what a refusal has to say besides which
@@ -260,7 +293,7 @@ impl Tally {
 #[derive(Default)]
 struct Notes {
     /// Junctions and absolute symlinks.
-    absolute: u64,
+    absolute: Listed,
     /// Alternate data streams that are left out.
     dropped: Listed,
     /// Bytes that the LZNT1-compressed streams expand to.
@@ -285,23 +318,32 @@ fn slot(ino: u32) -> usize {
     (ino - FIRST_INO) as usize
 }
 
-/// Gives every file that is carried over an inode and every name an entry in its directory,
-/// or lists the files that cannot be carried over.
+/// What walking the tree of a volume finds: an inode for every file that is carried over,
+/// an entry in its directory for every name, and whatever of them is in the way.
+struct Survey<'m> {
+    root: Planned<'m>,
+    rest: Vec<Planned<'m>>,
+    stamp: Timestamp,
+    /// Whether the root directory has no record, which is damage: the root that there is
+    /// here is then one that stands in for it, so that what is known to lie in it can be
+    /// examined all the same.
+    rootless: bool,
+    tally: Tally,
+    notes: Notes,
+    /// Windows system files in the root directory that are left out.
+    excluded: u64,
+}
+
+/// Walks the tree once and examines every file in it that a conversion with `options`
+/// would carry over. This is the one place that decides what is in a conversion's way:
+/// [`walk`] refuses by what it finds, and [`triage`] reports it.
 ///
 /// NTFS's own metadata files are left out, and so are the Windows system files in the root
-/// directory unless `options` asks for them. What is left out keeps its clusters, which the
-/// anchor holds on to.
-pub(crate) fn walk<'m>(
-    model: &'m VolumeModel,
-    index: &PathIndex,
-    options: &PlanOptions,
-) -> Result<Namespace<'m>, Vec<Refusal>> {
+/// directory unless `options` asks for them.
+fn survey<'m>(model: &'m VolumeModel, index: &PathIndex, options: &PlanOptions) -> Survey<'m> {
     let nodes = index.nodes();
-    // A root directory without a record is damage, which never gets this far.
-    let Some(root) = nodes[0].file.map(|file| &model.files[file]) else {
-        return Err(vec![Refusal::Corrupt { corruptions: 1 }]);
-    };
-    let stamp = root.standard_info;
+    let root = nodes[0].file.map(|file| &model.files[file]);
+    let stamp = root.and_then(|root| root.standard_info);
     let stamp = stamp.map_or_else(Timestamp::default, |info| {
         Timestamp::from_filetime(info.modified)
     });
@@ -309,15 +351,21 @@ pub(crate) fn walk<'m>(
     let (mut tally, mut notes) = (Tally::default(), Notes::default());
     // The root directory has streams and can be a link like any other, though to nothing
     // that could stand in for it.
-    let path = || index.path(0);
-    let mut block = |blocker| tally.add(blocker, path);
-    if examine(root, options, &path, &mut block, &mut notes).0 != directory {
-        block(Blocker::Link);
+    if let Some(root) = root {
+        let path = || index.path(0);
+        let mut block = |blocker| tally.add(blocker, contents(root), path);
+        if examine(root, options, &path, &mut block, &mut notes).0 != directory {
+            block(Blocker::Link);
+        }
     }
     let mut entries = dots(ROOT_INO, ROOT_INO);
     entries.push(entry(LOST_FOUND_INO, directory, LOST_FOUND));
     entries.push(entry(FSWITCH_INO, directory, FSWITCH));
-    let mut root = Planned::of(root, directory, Content::Directory(vec![entries]), options);
+    let entries = Content::Directory(vec![entries]);
+    let mut root = match root {
+        Some(root) => Planned::of(root, directory, entries, options),
+        None => Planned::added(directory, 0o755, stamp, entries),
+    };
     let mut fswitch = dots(FSWITCH_INO, ROOT_INO);
     fswitch.push(entry(ANCHOR_INO, Kind::Regular, "ntfs-anchor"));
     fswitch.push(entry(UNDO_INO, Kind::Regular, "undo"));
@@ -328,8 +376,10 @@ pub(crate) fn walk<'m>(
         Planned::added(Kind::Regular, 0o400, stamp, Content::Anchor),
         Planned::added(Kind::Regular, 0o600, stamp, Content::Undo),
     ];
-    // The node that each of `rest` was first found as, which is where its path comes from.
+    // The node that each of `rest` was first found as, which is where its path comes from,
+    // and the bytes of its contents.
     let mut found_as = vec![0; rest.len()];
+    let mut sizes = vec![0; rest.len()];
 
     // The inode of each node and of each file; zero for what is left out.
     let mut ino_of_node = vec![0; nodes.len()];
@@ -352,13 +402,14 @@ pub(crate) fn walk<'m>(
             continue;
         }
         let path = || index.path(id);
+        let bytes = contents(file);
         // A name that ext4 cannot hold gets no entry, and so is in no other name's way.
         let name = name.to_path_component().ok();
         if name.is_none() {
-            tally.add(Blocker::Name, path);
+            tally.add(Blocker::Name, bytes, path);
         }
         if ino_of_file[at] == 0 {
-            let mut block = |blocker| tally.add(blocker, path);
+            let mut block = |blocker| tally.add(blocker, bytes, path);
             let (kind, mut content) = examine(file, options, &path, &mut block, &mut notes);
             // Windows keeps a link to a directory as a directory, though an empty one.
             if kind == Kind::Symlink && !index.children(id).is_empty() {
@@ -372,6 +423,7 @@ pub(crate) fn walk<'m>(
             ino_of_file[at] = ino;
             rest.push(Planned::of(file, kind, content, options));
             found_as.push(id);
+            sizes.push(bytes);
         }
         let ino = ino_of_file[at];
         ino_of_node[id] = ino;
@@ -386,7 +438,7 @@ pub(crate) fn walk<'m>(
             let links = &mut rest[slot(ino)].links;
             // The first name too many is the one that the file is reported for.
             if *links == LINK_MAX {
-                tally.add(Blocker::TooManyLinks, path);
+                tally.add(Blocker::TooManyLinks, bytes, path);
             }
             *links = links.saturating_add(1);
         }
@@ -402,18 +454,27 @@ pub(crate) fn walk<'m>(
             continue;
         };
         let entries = mem::take(&mut blocks[0]);
-        let mut names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        // Of two entries with one name, the one that is reported is the one that came
+        // later, which in the root directory is never one of the conversion's own.
+        let mut names: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.ino))
+            .collect();
         names.sort_unstable();
-        for pair in names.windows(2).filter(|pair| pair[0] == pair[1]) {
-            let reserved = is_root && [LOST_FOUND, FSWITCH].contains(&pair[0]);
+        for pair in names.windows(2).filter(|pair| pair[0].0 == pair[1].0) {
+            let (name, ino) = pair[1];
+            let reserved = is_root && [LOST_FOUND, FSWITCH].contains(&name);
             let blocker = if reserved {
                 Blocker::ReservedName
             } else {
                 Blocker::DuplicateName
             };
             let directory = index.path(node);
-            tally.add(blocker, || {
-                format!("{}/{}", directory.trim_end_matches('/'), pair[0])
+            let bytes = ino.checked_sub(FIRST_INO);
+            let bytes = bytes.and_then(|slot| sizes.get(slot as usize));
+            let bytes = bytes.copied().unwrap_or(0);
+            tally.add(blocker, bytes, || {
+                format!("{}/{name}", directory.trim_end_matches('/'))
             });
         }
         // Its own two entries and one for each directory in it. A count of 1, which stands
@@ -421,23 +482,84 @@ pub(crate) fn walk<'m>(
         let links = entries.iter().filter(|entry| entry.kind == directory);
         let links = links.count();
         if links > usize::from(LINK_MAX) {
-            tally.add(Blocker::TooManyLinks, || index.path(node));
+            tally.add(Blocker::TooManyLinks, 0, || index.path(node));
         }
         planned.links = links as u16;
         *blocks = pack(entries);
     }
+    Survey {
+        root,
+        rest,
+        stamp,
+        rootless: nodes[0].file.is_none(),
+        tally,
+        notes,
+        excluded,
+    }
+}
 
+/// What of a volume is in the way of a conversion that leaves nothing out that it is not
+/// asked to: the files, by what it is about them, and the size of the volume and of its
+/// clusters.
+#[derive(Debug)]
+pub(crate) struct Triage {
+    pub(crate) shape: Shape,
+    /// The files that [`walk`] refuses, as it counts and lists them.
+    pub(crate) blocked: Vec<(Blocker, Listed)>,
+    /// Junctions and absolute symlinks, which are carried over with targets that lead
+    /// nowhere on Linux.
+    pub(crate) absolute: Listed,
+}
+
+/// Examines every file of the volume as [`walk`] does for a conversion that is asked for
+/// nothing in particular, and reports what that would refuse rather than refusing.
+///
+/// Unlike a plan, this is for a volume in whatever state: one that is damaged has what is
+/// left of its tree examined, down to a root directory that has no record.
+pub(crate) fn triage(model: &VolumeModel, index: &PathIndex) -> Triage {
+    let Survey { tally, notes, .. } = survey(model, index, &PlanOptions::default());
+    Triage {
+        shape: Shape::of(model),
+        blocked: tally.0.into_iter().collect(),
+        absolute: notes.absolute,
+    }
+}
+
+/// Gives every file that is carried over an inode and every name an entry in its directory,
+/// or lists the files that cannot be carried over.
+///
+/// NTFS's own metadata files are left out, and so are the Windows system files in the root
+/// directory unless `options` asks for them. What is left out keeps its clusters, which the
+/// anchor holds on to.
+pub(crate) fn walk<'m>(
+    model: &'m VolumeModel,
+    index: &PathIndex,
+    options: &PlanOptions,
+) -> Result<Namespace<'m>, Vec<Refusal>> {
+    let Survey {
+        root,
+        rest,
+        stamp,
+        rootless,
+        tally,
+        notes,
+        excluded,
+    } = survey(model, index, options);
+    // A root directory without a record is damage, which never gets this far.
+    if rootless {
+        return Err(vec![Refusal::Corrupt { corruptions: 1 }]);
+    }
     if !tally.0.is_empty() {
         let blockers = tally.0.into_iter();
-        let refusal = |(blocker, Listed { count, examples })| Refusal::Files {
+        let refusal = |(blocker, listed): (Blocker, Listed)| Refusal::Files {
             blocker,
-            files: count,
+            files: listed.count,
             uncompressed_bytes: match blocker {
                 Blocker::Compressed => Some(notes.compressed),
                 Blocker::Wof => Some(notes.wof),
                 _ => None,
             },
-            examples,
+            examples: listed.examples,
         };
         return Err(blockers.map(refusal).collect());
     }
@@ -453,11 +575,13 @@ pub(crate) fn walk<'m>(
          is finalized, unless --include-system carries them over",
     );
     note(
-        notes.absolute,
+        notes.absolute.count,
         "junctions and absolute symlinks that keep their Windows targets, which lead nowhere \
          on Linux",
     );
-    let Listed { count, examples } = notes.dropped;
+    let Listed {
+        count, examples, ..
+    } = notes.dropped;
     if count != 0 {
         let dropped = listed(count, &examples);
         warnings.push(format!(
@@ -497,8 +621,8 @@ fn examine<'m>(
         let expanded = |bytes: u64, stream: &Stream| bytes.saturating_add(stream.size());
         notes.compressed = compressed.fold(notes.compressed, expanded);
     }
-    // WSL 1 keeps a FIFO, a socket or a device node as a file that only its mode tells from
-    // any other, and whose contents mean nothing.
+    // WSL 1 and the kernel's ntfs3 keep a FIFO, a socket or a device node as a file that
+    // only its mode tells from any other, and whose contents mean nothing.
     let special =
         |mode: u32| matches!(mode & S_IFMT, 0o010_000 | 0o020_000 | 0o060_000 | 0o140_000);
     if file.wsl.mode.is_some_and(special) {
@@ -508,7 +632,9 @@ fn examine<'m>(
     let zone = |stream: &Stream| stream.name.eq_ignore_ascii_case("Zone.Identifier");
     if options.drop_ads || (options.drop_zone_identifier && alternate().all(zone)) {
         for stream in alternate() {
-            notes.dropped.add(|| format!("{}:{}", path(), stream.name));
+            notes
+                .dropped
+                .add(stream.size(), || format!("{}:{}", path(), stream.name));
         }
     } else if !alternate().all(zone) {
         block(Blocker::AlternateStream);
@@ -525,7 +651,7 @@ fn examine<'m>(
             relative: true,
         }) => Some(text(target).map(|target| target.replace('\\', "/").into_bytes())),
         Some(ReparseKind::Symlink { target, .. } | ReparseKind::Junction { target }) => {
-            notes.absolute += 1;
+            notes.absolute.add(contents(file), path);
             Some(text(target).map(String::into_bytes))
         }
         Some(ReparseKind::WslSymlink { target }) => Some(Some(target.to_vec())),

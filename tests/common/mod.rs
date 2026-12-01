@@ -277,6 +277,24 @@ pub(crate) fn index_root(directory: u64, children: &[(u64, &str)]) -> Vec<u8> {
     resident(0x90, "$I30", &root)
 }
 
+/// An `$EA` attribute with a four-byte value under each name, which is how WSL and the
+/// kernel's ntfs3 keep the owner and mode of a file.
+pub(crate) fn ea(entries: &[(&str, u32)]) -> Vec<u8> {
+    let mut value = Vec::new();
+    for (at, (name, number)) in entries.iter().enumerate() {
+        let mut entry = vec![0, 0, 0, 0, 0, name.len() as u8, 4, 0];
+        entry.extend([name.as_bytes(), &[0], &number.to_le_bytes()].concat());
+        entry.resize(entry.len().next_multiple_of(4), 0);
+        // Each entry but the last says where the next one starts.
+        if at + 1 != entries.len() {
+            let len = entry.len() as u32;
+            put(&mut entry, 0, len.to_le_bytes());
+        }
+        value.extend(entry);
+    }
+    resident(0xE0, "", &value)
+}
+
 /// The `$REPARSE_POINT` of a symbolic link to the absolute Windows path `target`.
 pub(crate) fn symlink(target: &str) -> Vec<u8> {
     let target = utf16(target);

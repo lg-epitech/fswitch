@@ -216,7 +216,7 @@ pub enum Blocker {
     /// More links than the 65,000 that ext4 counts: a file with as many names, or a
     /// directory with over 64,998 directories in it, each of which links back to it.
     TooManyLinks,
-    /// A FIFO, socket or device node, as WSL 1 marks them in `$LXMOD`.
+    /// A FIFO, socket or device node, as WSL 1 and the kernel's ntfs3 mark them in `$LXMOD`.
     SpecialFile,
     TooLarge,
     AlternateStream,
@@ -225,7 +225,7 @@ pub enum Blocker {
 }
 
 impl Blocker {
-    fn describe(self) -> &'static str {
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::Encrypted => "EFS-encrypted files, which only Windows can decrypt",
             Self::Compressed => "LZNT1-compressed files; `compact /u` on Windows expands them",
@@ -241,7 +241,7 @@ impl Blocker {
                 "files with over 65,000 names and directories with over 64,998 directories \
                  in them, which is more links than ext4 counts without a hash tree"
             }
-            Self::SpecialFile => "FIFOs, sockets and device nodes from WSL 1",
+            Self::SpecialFile => "FIFOs, sockets and device nodes (WSL / ntfs3)",
             Self::TooLarge => "files larger than the 16 TiB that an ext4 file holds",
             Self::AlternateStream => {
                 "files with alternate data streams; --drop-ads leaves the streams out"

@@ -1,26 +1,22 @@
 //! Structural audit: who owns which cluster, whether `$Bitmap` and the directory indexes agree
 //! with the MFT, and what stands between the volume and a conversion.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
+use crate::ext4_plan::{Blocker, Listed, Triage, triage};
 use crate::ntfs_core::{
-    AttrType, BlockReader, Content, Diagnostic, Hibernation, IndexEntry, LogFileState, ReparseKind,
-    VolumeModel, read_directory,
+    AttrType, BlockReader, Content, Diagnostic, Hibernation, IndexEntry, LogFileState, VolumeModel,
+    read_directory,
 };
 use serde::Serialize;
 
 use crate::ntfs_ops::path::display;
-use crate::ntfs_ops::query::{data_size, info, stream_label};
+use crate::ntfs_ops::query::{info, stream_label};
 use crate::ntfs_ops::{PathIndex, VolumeInfo};
 
 const BOOT: u64 = 7;
 const BAD_CLUS: u64 = 8;
-/// The only cluster size that conversion handles is a multiple of ext4's block size.
-const EXT4_BLOCK: u32 = 4096;
-/// How many paths a finding about many files quotes.
-const EXAMPLES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +142,10 @@ pub enum Issue {
     ClusterSize {
         cluster_size: u32,
     },
+    /// A volume of more bytes than a conversion lays an ext4 filesystem out over.
+    VolumeTooLarge {
+        bytes: u64,
+    },
     /// `$BadClus` lists bad clusters.
     BadClusters {
         clusters: u64,
@@ -161,6 +161,9 @@ pub enum Issue {
     },
 }
 
+/// What about a file a conversion does not carry over, or not as it is: everything that a
+/// plan refuses a file for, by the name that the plan has for it, and what it carries over
+/// with a warning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Feature {
@@ -173,35 +176,48 @@ pub enum Feature {
     /// A name that Linux cannot hold: too long in UTF-8, invalid UTF-16, `/` or NUL, or one of
     /// `.` and `..`.
     Name,
+    /// A name that another entry of the same directory has too.
+    DuplicateName,
+    /// A name in the root directory that a conversion needs for itself: `lost+found` or
+    /// `.fswitch`.
+    ReservedName,
+    /// A link whose target ext4 cannot hold, or a link that is a directory with entries.
+    Link,
+    /// More links than ext4 counts for a file, or for a directory without a hash tree.
+    TooManyLinks,
+    /// A FIFO, socket or device node, as WSL 1 and the kernel's ntfs3 mark them in `$LXMOD`.
+    SpecialFile,
+    /// A file of more bytes than an ext4 file holds.
+    TooLarge,
     AlternateStream,
-    /// No alternate stream but the `Zone.Identifier` that browsers leave on downloads.
+    /// No alternate stream but the `Zone.Identifier` that browsers leave on downloads, which
+    /// a conversion is in the way of unless it is told to leave the stream out.
     ZoneIdentifier,
     /// A junction or absolute symlink, whose target only means something to Windows.
     AbsoluteLink,
 }
 
-impl Feature {
-    fn severity(self) -> Severity {
-        match self {
-            Self::ZoneIdentifier | Self::AbsoluteLink => Severity::Info,
-            _ => Severity::Blocker,
-        }
-    }
-
-    fn describe(self) -> &'static str {
-        match self {
-            Self::Encrypted => "EFS-encrypted files",
-            Self::Compressed => "LZNT1-compressed files",
-            Self::Wof => "WOF-compressed files",
-            Self::Dedup => "deduplicated files",
-            Self::Cloud => "cloud placeholders",
-            Self::UnknownReparse => "reparse points of an unknown kind",
-            Self::Name => "files named as Linux cannot name one",
-            Self::AlternateStream => "files with alternate data streams",
-            Self::ZoneIdentifier => {
-                "files with a Zone.Identifier stream, which conversion can drop"
-            }
-            Self::AbsoluteLink => "junctions and absolute symlinks, whose targets stay as they are",
+/// Every reason that a plan has to refuse a file is one that an audit reports, under the
+/// same name. A reason that is added to the one is missing here until it is added to the
+/// other, and the compiler says so.
+impl From<Blocker> for Feature {
+    fn from(blocker: Blocker) -> Self {
+        match blocker {
+            Blocker::Encrypted => Self::Encrypted,
+            Blocker::Compressed => Self::Compressed,
+            Blocker::Wof => Self::Wof,
+            Blocker::Dedup => Self::Dedup,
+            Blocker::Cloud => Self::Cloud,
+            Blocker::UnknownReparse => Self::UnknownReparse,
+            Blocker::Name => Self::Name,
+            Blocker::DuplicateName => Self::DuplicateName,
+            Blocker::ReservedName => Self::ReservedName,
+            Blocker::Link => Self::Link,
+            Blocker::TooManyLinks => Self::TooManyLinks,
+            Blocker::SpecialFile => Self::SpecialFile,
+            Blocker::TooLarge => Self::TooLarge,
+            Blocker::AlternateStream => Self::AlternateStream,
+            Blocker::ZoneIdentifier => Self::ZoneIdentifier,
         }
     }
 }
@@ -309,7 +325,11 @@ fn state(model: &VolumeModel, report: &mut AuditReport) {
             Severity::Warning,
             "Windows was interrupted while resuming from hibernation",
         ),
-        Hibernation::Inactive | Hibernation::Unknown => {}
+        Hibernation::Unknown => note(
+            Severity::Warning,
+            "there is no telling whether Windows is hibernated: hiberfil.sys cannot be read",
+        ),
+        Hibernation::Inactive => {}
     }
 }
 
@@ -666,94 +686,51 @@ fn tree(model: &VolumeModel, index: &PathIndex, report: &mut AuditReport) {
     }
 }
 
-#[derive(Default)]
-struct Tally {
-    files: u64,
-    bytes: u64,
-    examples: Vec<String>,
-}
-
 /// What a conversion to ext4 would refuse, or carry over other than as it is.
+///
+/// Which files those are is not decided here: the walk that a plan refuses a volume by is
+/// the one that examines them, for a conversion that is asked for nothing in particular.
 fn readiness(model: &VolumeModel, index: &PathIndex, report: &mut AuditReport) {
-    let cluster_size = model.boot.cluster_size;
-    if !cluster_size.is_multiple_of(EXT4_BLOCK) {
+    let Triage {
+        shape,
+        blocked,
+        absolute,
+    } = triage(model, index);
+    if let Some(cluster_size) = shape.cluster_size {
         let message = format!("clusters of {cluster_size} bytes are no multiple of 4096");
         let issue = Issue::ClusterSize { cluster_size };
         report.push(Severity::Blocker, issue, message);
     }
-
-    let mut tallies = BTreeMap::<Feature, Tally>::new();
-    for (at, file) in model.files.iter().enumerate() {
-        // NTFS's own metadata files are not converted, and neither is what has no path.
-        let Some(&node) = index.nodes_of(at).first() else {
-            continue;
-        };
-        if node == 0 || index.nodes()[node].system {
-            continue;
-        }
-        let streams = || file.streams.iter();
-        let alternate = |zone: bool| {
-            let mut named = streams()
-                .filter(|stream| stream.ty == AttrType::DATA && !stream.name.units().is_empty());
-            named.any(|stream| (stream.name == *"Zone.Identifier") == zone)
-        };
-        let (zone, alternate) = (alternate(true), alternate(false));
-        let reparse = file.reparse.as_ref().map(|reparse| &reparse.kind);
-        let features = [
-            (Feature::Encrypted, streams().any(|stream| stream.encrypted)),
-            (
-                Feature::Compressed,
-                streams().any(|stream| stream.compressed),
-            ),
-            (Feature::Wof, reparse == Some(&ReparseKind::Wof)),
-            (Feature::Dedup, reparse == Some(&ReparseKind::Dedup)),
-            (Feature::Cloud, reparse == Some(&ReparseKind::Cloud)),
-            (
-                Feature::UnknownReparse,
-                reparse == Some(&ReparseKind::Unknown),
-            ),
-            (
-                Feature::Name,
-                file.links()
-                    .any(|name| name.name.to_path_component().is_err()),
-            ),
-            (Feature::AlternateStream, alternate),
-            (Feature::ZoneIdentifier, zone && !alternate),
-            (
-                Feature::AbsoluteLink,
-                matches!(
-                    reparse,
-                    Some(
-                        ReparseKind::Junction { .. }
-                            | ReparseKind::Symlink {
-                                relative: false,
-                                ..
-                            }
-                    )
-                ),
-            ),
-        ];
-        for (feature, _) in features.into_iter().filter(|&(_, found)| found) {
-            let tally = tallies.entry(feature).or_default();
-            tally.files += 1;
-            tally.bytes = tally.bytes.saturating_add(data_size(file));
-            if tally.examples.len() < EXAMPLES {
-                tally.examples.push(index.path(node));
-            }
-        }
+    if let Some(bytes) = shape.too_large {
+        let message =
+            format!("a volume of {bytes} bytes is past the 256 TiB that a conversion handles");
+        let issue = Issue::VolumeTooLarge { bytes };
+        report.push(Severity::Blocker, issue, message);
     }
-    for (feature, tally) in tallies {
-        let Tally {
-            files,
+
+    let blocked = blocked.into_iter().map(|(blocker, listed)| {
+        let (feature, what) = (Feature::from(blocker), blocker.describe());
+        (Severity::Blocker, feature, what, listed)
+    });
+    let absolute = (
+        Severity::Info,
+        Feature::AbsoluteLink,
+        "junctions and absolute symlinks, whose targets stay as they are",
+        absolute,
+    );
+    let absolute = Some(absolute).filter(|(.., listed)| listed.count != 0);
+    for (severity, feature, what, listed) in blocked.chain(absolute) {
+        let Listed {
+            count: files,
             bytes,
             examples,
-        } = tally;
+        } = listed;
         let more = if files > examples.len() as u64 {
             ", …"
         } else {
             ""
         };
-        let (what, examples_shown) = (feature.describe(), examples.join(", "));
+        let examples_shown = examples.join(", ");
         let message = format!("{what}: {files}, of {bytes} bytes in all: {examples_shown}{more}");
         let issue = Issue::Unsupported {
             feature,
@@ -761,6 +738,6 @@ fn readiness(model: &VolumeModel, index: &PathIndex, report: &mut AuditReport) {
             bytes,
             examples,
         };
-        report.push(feature.severity(), issue, message);
+        report.push(severity, issue, message);
     }
 }

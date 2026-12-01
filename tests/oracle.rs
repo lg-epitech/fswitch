@@ -22,7 +22,7 @@ use fswitch::ntfs_core::{AttrType, BlockReader, Content, FileReader, MemReader, 
 use fswitch::ntfs_ops::{PathIndex, audit};
 
 use crate::common::{
-    CLUSTER, RECORD, attribute_offset, attributes, file_record, first_run, format, fresh, mark,
+    CLUSTER, RECORD, attribute_offset, attributes, ea, file_record, first_run, format, fresh, mark,
     mark_bad, named, non_resident, ntfscp, open, pattern, populated, put, record_offset, resident,
     rewrite, symlink, tool, write,
 };
@@ -340,24 +340,6 @@ fn stamp(label: &str, unix: i64, ticks: u64) -> String {
         unix as u32,
         (ticks * 100) << 2 | epoch as u64
     )
-}
-
-/// An `$EA` attribute with a four-byte value under each name, which is how WSL keeps the
-/// owner and mode of a file.
-fn ea(entries: &[(&str, u32)]) -> Vec<u8> {
-    let mut value = Vec::new();
-    for (at, (name, number)) in entries.iter().enumerate() {
-        let mut entry = vec![0, 0, 0, 0, 0, name.len() as u8, 4, 0];
-        entry.extend([name.as_bytes(), &[0], &number.to_le_bytes()].concat());
-        entry.resize(entry.len().next_multiple_of(4), 0);
-        // Each entry but the last says where the next one starts.
-        if at + 1 != entries.len() {
-            let len = entry.len() as u32;
-            put(&mut entry, 0, len.to_le_bytes());
-        }
-        value.extend(entry);
-    }
-    resident(0xE0, "", &value)
 }
 
 #[test]
