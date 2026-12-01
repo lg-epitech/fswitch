@@ -215,12 +215,25 @@ fn print_recovered(out: &mut impl Write, report: &RecoverReport) -> io::Result<(
 
 fn print_finalized(out: &mut impl Write, report: &FinalizeReport) -> io::Result<()> {
     print_warnings(out, &report.warnings)?;
+    // What an attempt that stopped has done is not done again, and is not counted here:
+    // nothing left to do is not nothing done.
+    let done = |files: u64, did: String| match (report.resumed, files) {
+        (true, 0) => "already done in an earlier attempt".into(),
+        (true, _) => format!("{did} (resumed)"),
+        (false, _) => did,
+    };
     let rows = [
         ("Filesystem", format!("ext4, UUID {}", report.uuid)),
-        ("Unsealed", count(report.files_unsealed, "file")),
+        (
+            "Unsealed",
+            done(report.files_unsealed, count(report.files_unsealed, "file")),
+        ),
         (
             "Zeroed",
-            format!("past the end of {}", count(report.tails_zeroed, "file")),
+            done(
+                report.tails_zeroed,
+                format!("past the end of {}", count(report.tails_zeroed, "file")),
+            ),
         ),
         (
             "Directories",

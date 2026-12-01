@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -123,10 +123,14 @@ pub struct FinalizeReport {
     pub label: String,
     /// The line of `/etc/fstab` that mounts the filesystem.
     pub fstab: String,
-    /// Files that lost their immutability, `/.fswitch/ntfs-anchor` and `/.fswitch/undo` among them.
+    /// Files that lost their immutability in this run. `/.fswitch/ntfs-anchor` and
+    /// `/.fswitch/undo`, which are removed as they are, are not among them.
     pub files_unsealed: u64,
-    /// Files whose last block had the bytes past the end of the file zeroed.
+    /// Files whose last block had the bytes past the end of the file zeroed in this run.
     pub tails_zeroed: u64,
+    /// Whether an earlier finalization of the volume had begun, and stopped. What that one
+    /// unsealed and zeroed is done, and is counted in neither of the two.
+    pub resumed: bool,
     pub htree: bool,
     pub warnings: Vec<String>,
 }
@@ -1071,7 +1075,9 @@ fn finalizing<E: Into<MigrateError>>(step: &'static str) -> impl FnOnce(E) -> Mi
 /// anchor, which frees every block that only NTFS had a use for, `tune2fs` adds the
 /// journal, `debugfs` removes `/.fswitch` and the record in it, and `e2fsck` gives the
 /// directories their hash trees if `htree` asks for them and has the last word on the
-/// result.
+/// result. Neither `tune2fs` nor `e2fsck` takes a block device that another has claimed,
+/// so the claim is given up for each of the two, and it is looked at once more each time
+/// whether the volume is mounted nowhere and still the one that was opened.
 ///
 /// Whatever of this stops once it has begun is [`Interrupted`](MigrateError::Interrupted),
 /// and is taken up again by doing it once more, by a record that says that the volume is
@@ -1085,13 +1091,28 @@ pub fn migrate_finalize(
 ) -> Result<FinalizeReport, MigrateError> {
     let mut warnings = Vec::new();
     let not_on_probation = |why: &str| MigrateError::NotInProbation(why.into());
-    // e2fsprogs is given the volume by its name, which is to be a name of what is open here.
+    // e2fsprogs is given the volume by its name, which is to be a name of what is open here,
+    // and to stay one while the volume is not held open: what the name leads to is noted
+    // before it is held against what is open, and is what it must lead to from then on.
+    let another = || {
+        let path = path.display();
+        MigrateError::Refused(format!(
+            "{path} is another volume than the one that was opened"
+        ))
+    };
+    let named = identity(path)?;
     if !device.same_file(path)? {
-        return Err(MigrateError::Refused(format!(
-            "{} is another volume than the one that was opened",
-            path.display()
-        )));
+        return Err(another());
     }
+    // What is looked at each time the claim to the volume was given up: nothing has
+    // mounted the volume, and its name still leads to it.
+    let unchanged = || {
+        device::unmounted(path)?;
+        match identity(path)? == named {
+            true => Ok(()),
+            false => Err(another()),
+        }
+    };
     let fs = Ext4::open(&device, 0).map_err(|error| match error.kind() {
         io::ErrorKind::InvalidData => not_on_probation(&error.to_string()),
         _ => error.into(),
@@ -1100,6 +1121,9 @@ pub fn migrate_finalize(
     let found = undo::discover(&device, path, host, &mut warnings)?;
     let found = found.filter(|found| found.record.is_committed(&block0));
     let (uuid, label) = (uuid_text(&fs.uuid), fs.label.clone());
+    // A finalization that stopped left a journal, or a record that says what was under way.
+    let finalizing_already = |found: &Found| found.record.state == UndoState::Finalizing;
+    let resumed = fs.has_journal || found.as_ref().is_some_and(finalizing_already);
     let (record, host, files_unsealed, tails_zeroed) = if fs.has_journal {
         // Only finalizing adds a journal, and what it does next is to take the record out
         // of `/.fswitch`, and last of all the file from the host. Either that is still there
@@ -1141,14 +1165,28 @@ pub fn migrate_finalize(
     } else {
         "has_journal"
     };
-    preview::output("tune2fs", &["-O".as_ref(), features.as_ref(), volume])
-        .map_err(finalizing("adding the journal"))?;
-    // The record in `/.fswitch` was what said what is under way for as long as the filesystem
-    // had no journal to say so. It goes while the volume is still claimed.
-    retire(&device, path, &record).map_err(finalizing("removing the undo record"))?;
-    // e2fsck takes no volume that another has claimed. With the claim goes what kept the
-    // volume from being mounted, so that it is looked at once more whether it is.
+    // tune2fs claims a block device for itself to make the journal on, and gives up on one
+    // that is claimed already. With the claim goes what kept the volume from being mounted,
+    // so that it is looked at once more whether it is.
     drop(device);
+    let journal = || {
+        unchanged()?;
+        preview::output("tune2fs", &["-O".as_ref(), features.as_ref(), volume])
+    };
+    journal().map_err(finalizing("adding the journal"))?;
+    // The record in `/.fswitch` was what said what is under way for as long as the filesystem
+    // had no journal to say so. It goes from a volume that is claimed again, and that is
+    // the one that the claim was given up on.
+    let retired = || {
+        let device = OsDevice::open(path)?;
+        if !device.same_file(path)? || identity(path)? != named {
+            return Err(another());
+        }
+        retire(&device, path, &record)
+    };
+    retired().map_err(finalizing("removing the undo record"))?;
+    // e2fsck takes no volume that another has claimed either, and the claim went with
+    // what took the record away.
     let check = |flags: &str, sound: &[i32]| {
         let check = preview::run("e2fsck", &[flags.as_ref(), volume])?;
         if check
@@ -1165,7 +1203,7 @@ pub fn migrate_finalize(
         })
     };
     let checked = || {
-        device::unmounted(path)?;
+        unchanged()?;
         // Rebuilding directories changes the filesystem, which e2fsck reports as it would
         // report having repaired one: by exiting with 1.
         if htree {
@@ -1196,9 +1234,18 @@ pub fn migrate_finalize(
         label,
         files_unsealed,
         tails_zeroed,
+        resumed,
         htree,
         warnings,
     })
+}
+
+/// What tells the file or the device at `path` from any other that could come to have its
+/// name: the inode that the name leads to and, for a device, which device that is the
+/// node of.
+fn identity(path: &Path) -> io::Result<(u64, u64, u64)> {
+    let named = fs::metadata(path)?;
+    Ok((named.dev(), named.ino(), named.rdev()))
 }
 
 /// The part of [`migrate_finalize`] that there is no way back from: marks the undo record
@@ -1291,8 +1338,8 @@ fn end_probation(
         if ![ANCHOR_INO, UNDO_INO].contains(&inode.ino) {
             let flags = inode.flags() & !IMMUTABLE_FL;
             let _ = writeln!(requests, "set_inode_field <{}> flags {flags:#x}", inode.ino);
+            files_unsealed += 1;
         }
-        files_unsealed += 1;
         Ok(())
     })?;
     // Zeroes only go where the contents of a file are: past the header, on the volume, and

@@ -667,6 +667,10 @@ fn converts_a_volume_there_and_back_and_to_the_end() {
     assert_eq!(code, OK, "{stderr}");
     assert!(features().contains("dir_index") && !undo.exists());
     let report = json(&stdout);
+    // What the attempt that stopped did is done, and none of it is counted as done now.
+    assert_eq!(report["resumed"], true, "{stdout}");
+    let done = [&report["files_unsealed"], &report["tails_zeroed"]];
+    assert_eq!(done, [&json("0"), &json("0")], "{stdout}");
     let fstab = report["fstab"].as_str().unwrap();
     let line = format!(
         "UUID={} /mnt/fswitch_test ext4 defaults,noatime 0 2",
@@ -775,6 +779,10 @@ fn finalizing_without_an_undo_file_is_taken_up_again_by_the_record_on_the_volume
             ),
             "{stdout}"
         );
+        // Nothing was left to unseal or to zero, which is not to say that nothing was.
+        let done = "\nUnsealed           already done in an earlier attempt\nZeroed             \
+                    already done in an earlier attempt\n";
+        assert!(stdout.contains(done), "{stdout}");
         assert!(features(image).contains("has_journal"));
         assert!(!stat(image, "ls -p /").contains("/.fswitch/"));
         let check = Command::new("e2fsck")
@@ -816,6 +824,60 @@ fn finalizing_with_a_warning_exits_with_1() {
         ),
         "{stdout}"
     );
+    // An attempt that is the first says what it did, and of no other.
+    assert!(
+        stdout
+            .contains("\nUnsealed           5 files\nZeroed             past the end of 4 files\n"),
+        "{stdout}"
+    );
     let (code, stdout, _) = fswitch(&["migrate", "finalize", image, "--json"]);
     assert_eq!((code, stdout.as_str()), (REFUSED, ""));
+}
+
+#[test]
+fn finalizing_once_more_tells_what_is_done_now_from_what_was_done_before() {
+    let (path, undo) = (scratch("cli-resumed.img"), scratch("cli-resumed.undo"));
+    let _ = fs::remove_file(&undo);
+    populated(&path);
+    let (image, undo_file) = (path.to_str().unwrap(), undo.to_str().unwrap());
+    let step = |step: &str, flags: &[&str]| {
+        let args = ["migrate", step, image, "--undo-file", undo_file];
+        fswitch(&[&args, flags].concat())
+    };
+    let (code, _, stderr) = step("run", &["--drop-ads"]);
+    assert_eq!(code, OK, "{stderr}");
+    // Finalizing stops before a file is unsealed, for want of a `debugfs` to unseal one
+    // with: where `fswitch` looks for its tools, there is nothing. The record says that the
+    // volume is being finalized by then, and the ends of the files are zeroed.
+    let tools = scratch("cli-resumed.tools");
+    let _ = fs::remove_dir_all(&tools);
+    fs::create_dir(&tools).unwrap();
+    let mut stopped = Command::new(env!("CARGO_BIN_EXE_fswitch"));
+    let stopped = stopped.args(["migrate", "finalize", image, "--undo-file", undo_file]);
+    let stopped = stopped.env("PATH", &tools).output().unwrap();
+    let stderr = String::from_utf8(stopped.stderr).unwrap();
+    assert_eq!(stopped.status.code(), Some(CORRUPTION), "{stderr}");
+    assert!(
+        stderr.contains("stopped while freeing what only NTFS needed"),
+        "{stderr}"
+    );
+    // Every file is still sealed, so that the attempt that takes it up unseals them all,
+    // and zeroes once more what was zeroed: it says that it did, and that it was no first.
+    let (code, stdout, stderr) = step("finalize", &[]);
+    assert_eq!(code, OK, "{stdout}{stderr}");
+    let done = "\nUnsealed           5 files (resumed)\nZeroed             past the end of 4 \
+                files (resumed)\n";
+    assert!(stdout.contains(done), "{stdout}");
+    assert!(
+        stdout.ends_with(
+            "\nfinalized: the volume is ext4 with a journal, and there is no way back\n"
+        ),
+        "{stdout}"
+    );
+    let check = Command::new("e2fsck")
+        .args(["-fn", image])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0));
+    assert!(!undo.exists());
 }

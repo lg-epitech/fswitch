@@ -14,8 +14,8 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fswitch::ext4_plan::{ANCHOR_INO, BLOCK_SIZE, PlanOptions, UNDO_INO};
 use fswitch::ext4_synth::BlockSink;
@@ -263,6 +263,18 @@ fn debugfs_write(image: &Path, request: &str) {
     assert!(run.output().unwrap().status.success(), "{request}");
 }
 
+/// The inodes up to number `last` that are immutable in the filesystem at `image`, as
+/// `debugfs` reads their flags.
+fn immutable(image: &Path, last: u32) -> Vec<u32> {
+    let flagged = |ino: &u32| {
+        let stat = String::from_utf8(debugfs(image, &format!("stat <{ino}>"))).unwrap();
+        let flags = stat.split("Flags: 0x").nth(1);
+        let flags = flags.and_then(|flags| flags.split_whitespace().next());
+        u32::from_str_radix(flags.unwrap(), 16).unwrap() & 0x10 != 0
+    };
+    (1..=last).filter(flagged).collect()
+}
+
 fn assert_reads(image: &Path, files: &[(&str, Vec<u8>)]) {
     for (path, contents) in files {
         assert!(
@@ -458,7 +470,15 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
         .sum();
 
     let committed = UndoRecord::parse(&fs::read(&undo).unwrap()).unwrap();
+    let sealed = immutable(&image, committed.seal.inodes_used);
+    assert!(sealed.contains(&ANCHOR_INO) && sealed.contains(&UNDO_INO));
     let report = migrate_finalize(device, &image, host(Some(&undo)), true).unwrap();
+    // The two files of `/.fswitch` are removed, and no file that anyone gets to write to.
+    assert_eq!(report.files_unsealed, sealed.len() as u64 - 2, "{report:?}");
+    assert!(!report.resumed, "{report:?}");
+    // The two inodes are free, and keep the flags that they had.
+    let left = immutable(&image, committed.seal.inodes_used);
+    assert_eq!(left, [ANCHOR_INO, UNDO_INO]);
     let finalized = fs::read(&image).unwrap();
     assert!(finalized[slack.clone()].iter().all(|&byte| byte == 0));
     assert!(finalized[slack.start - 992..slack.start] == converted[slack.start - 992..slack.start]);
@@ -713,8 +733,13 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
     }
     assert!(fs::read(&image).unwrap() == begun && fs::read(&undo).unwrap() == record);
 
+    // Nothing that the first attempt did was past doing again: every file is still sealed,
+    // and the four blocks are zeroed once more, by an attempt that says that it is no first.
+    let sealed = immutable(&image, UndoRecord::parse(&record).unwrap().seal.inodes_used);
     let report = migrate_finalize(device, &image, host(Some(&undo)), false).unwrap();
     assert_eq!(report.tails_zeroed, 4, "{report:?}");
+    assert_eq!(report.files_unsealed, sealed.len() as u64 - 2, "{report:?}");
+    assert!(report.resumed, "{report:?}");
     assert_ext4(&image);
     assert_reads(&image, &files);
     let root = String::from_utf8(debugfs(&image, "ls -p /")).unwrap();
@@ -1192,10 +1217,34 @@ impl Drop for Attached {
     }
 }
 
+/// The type of a partition that Windows keeps its data on.
+const WINDOWS: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+/// Where the one partition of a disk that [`partitioned`] makes starts, in bytes.
+const PARTITION_START: usize = 2048 * SECTOR;
+
+/// Makes the file at `disk` a disk with a GPT whose one partition holds `volume`, and says
+/// that Windows keeps its data there, and attaches it as a loop device with its partition.
+fn partitioned(disk: &Path, volume: &[u8]) -> Attached {
+    let sectors = volume.len() / SECTOR;
+    let table = format!("label: gpt\nstart=2048, size={sectors}, type={WINDOWS}\n");
+    let around = vec![0; PARTITION_START];
+    fs::write(disk, [&around[..], volume, &around].concat()).unwrap();
+    let mut sfdisk = Command::new("sfdisk");
+    let sfdisk = sfdisk.arg("--quiet").arg(disk).stdin(Stdio::piped());
+    let mut sfdisk = sfdisk.stderr(Stdio::null()).spawn().unwrap();
+    let script = sfdisk.stdin.take().unwrap();
+    { script }.write_all(table.as_bytes()).unwrap();
+    assert!(sfdisk.wait().unwrap().success());
+    let attach = ["--find", "--show", "--partscan", disk.to_str().unwrap()];
+    let attached = String::from_utf8(tool("losetup", &attach)).unwrap();
+    let attached = Attached(attached.trim().to_string());
+    tool("udevadm", &["settle"]);
+    attached
+}
+
 #[test]
 #[ignore = "takes root: it attaches a loop device, maps a preview of it and mounts that"]
 fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
-    const WINDOWS: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
     const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
     const RECOVERY: &str = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC";
     let (image, undo) = places("loop");
@@ -1205,21 +1254,9 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     // The volume is the one partition of a disk with a GPT, which says that Windows keeps
     // its data there.
     let disk = scratch("lifecycle-loop.disk");
-    let (start, sectors) = (2048 * SECTOR, original.0.len() / SECTOR);
-    let table = format!("label: gpt\nstart=2048, size={sectors}, type={WINDOWS}\n");
-    let around = vec![0; start];
-    fs::write(&disk, [&around[..], &original.0, &around].concat()).unwrap();
-    let mut sfdisk = Command::new("sfdisk");
-    let sfdisk = sfdisk.arg("--quiet").arg(&disk).stdin(Stdio::piped());
-    let mut sfdisk = sfdisk.stderr(Stdio::null()).spawn().unwrap();
-    let script = sfdisk.stdin.take().unwrap();
-    { script }.write_all(table.as_bytes()).unwrap();
-    assert!(sfdisk.wait().unwrap().success());
+    let start = PARTITION_START;
+    let attached = partitioned(&disk, &original.0);
     let volume = start..start + original.0.len();
-    let attach = ["--find", "--show", "--partscan", disk.to_str().unwrap()];
-    let attached = String::from_utf8(tool("losetup", &attach)).unwrap();
-    let attached = Attached(attached.trim().to_string());
-    tool("udevadm", &["settle"]);
     let partition = format!("{}p1", attached.0);
     let path = Path::new(&partition);
     let kind = || String::from_utf8(tool("sfdisk", &["--part-type", &attached.0, "1"])).unwrap();
@@ -1311,4 +1348,189 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     let restored = MemReader(restored[volume].to_vec());
     assert_sound(&restored);
     ntfs.assert_restored(&restored, &original);
+}
+
+/// A volume that stays open for as long as anyone holds on to it: whoever is handed it and
+/// lets go of it has given up no claim to it.
+struct Held(Arc<OsDevice>);
+
+impl BlockReader for Held {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+}
+
+impl BlockDevice for Held {
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.0.write_all_at(offset, buf)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.0.sync_data()
+    }
+
+    fn is_block_device(&self) -> bool {
+        self.0.is_block_device()
+    }
+
+    fn same_file(&self, path: &Path) -> io::Result<bool> {
+        self.0.same_file(path)
+    }
+}
+
+/// Asserts that the partition at `path` holds a filesystem that was finalized with hash
+/// trees, and that the kernel has it be what any other ext4 filesystem is: one that holds
+/// `files`, each of which can be written to, and none of which is immutable any longer.
+fn assert_finalized(path: &Path, root: &Path, files: &[(&str, Vec<u8>)], inodes: u32) {
+    assert_ext4(path);
+    let summary = String::from_utf8(tool("dumpe2fs", &["-h", path.to_str().unwrap()])).unwrap();
+    let features = summary
+        .lines()
+        .find(|line| line.starts_with("Filesystem features:"));
+    let features = features.unwrap();
+    assert!(
+        features.contains("has_journal") && features.contains("dir_index"),
+        "{features}"
+    );
+    let listed = String::from_utf8(debugfs(path, "ls -p /")).unwrap();
+    assert!(
+        listed.contains("/lost+found/") && !listed.contains("/.fswitch/"),
+        "{listed}"
+    );
+    // The two inodes of `/.fswitch` are free, and keep the flags that they had.
+    assert_eq!(immutable(path, inodes), [ANCHOR_INO, UNDO_INO]);
+    assert_reads(path, files);
+
+    fs::create_dir_all(root).unwrap();
+    tool(
+        "mount",
+        &["-t", "ext4", path.to_str().unwrap(), root.to_str().unwrap()],
+    );
+    let within = |file: &str| root.join(file.trim_start_matches('/'));
+    let hidden = fs::symlink_metadata(root.join(".fswitch"));
+    let read: Vec<_> = files
+        .iter()
+        .map(|(file, _)| fs::read(within(file)))
+        .collect();
+    // Every file that the conversion had sealed is one to write to now, which the kernel
+    // lets nobody open an immutable file for: with more at its end, and with other
+    // contents altogether, under each of its names.
+    let opened: Vec<_> = files
+        .iter()
+        .map(|(file, _)| fs::File::options().write(true).open(within(file)))
+        .collect();
+    let opened: Vec<_> = opened.into_iter().map(|opened| opened.map(drop)).collect();
+    let grown = fs::File::options()
+        .append(true)
+        .open(within("/small.txt"))
+        .and_then(|mut small| small.write_all(b"written after the probation"));
+    let regrown = fs::read(within("/small.txt"));
+    let replaced = fs::write(within("/big.bin"), b"overwritten");
+    let replacement = fs::read(within("/docs/link.bin"));
+    let added = fs::write(root.join("added.bin"), pattern(9, 3 * CLUSTER));
+    tool("umount", &[root.to_str().unwrap()]);
+    assert_eq!(hidden.unwrap_err().kind(), io::ErrorKind::NotFound);
+    for (((file, contents), read), opened) in files.iter().zip(read).zip(opened) {
+        assert!(read.unwrap() == *contents, "{file}");
+        opened.unwrap_or_else(|error| panic!("{file}: {error}"));
+    }
+    grown.unwrap();
+    let small = files.iter().find(|(file, _)| *file == "/small.txt");
+    let longer = [&small.unwrap().1[..], b"written after the probation"].concat();
+    assert!(regrown.unwrap() == longer);
+    replaced.unwrap();
+    assert_eq!(replacement.unwrap(), b"overwritten");
+    added.unwrap();
+    assert_ext4(path);
+}
+
+#[test]
+#[ignore = "takes root: it attaches loop devices and mounts what it finalized on them"]
+fn partition_is_finalized_though_e2fsprogs_claims_it_for_itself() {
+    let finalized = |name: &str, stuck: bool| {
+        let (image, undo) = places(name);
+        let files = fixture(&image);
+        let disk = scratch(&format!("lifecycle-{name}.disk"));
+        let attached = partitioned(&disk, &fs::read(&image).unwrap());
+        let partition = format!("{}p1", attached.0);
+        let path = Path::new(&partition);
+        let root = scratch(&format!("lifecycle-{name}.mnt"));
+
+        let device = Arc::new(OsDevice::open(path).unwrap());
+        assert!(device.is_block_device());
+        migrate_run(&*device, path, &options(&undo)).unwrap();
+        let record = UndoRecord::parse(&fs::read(&undo).unwrap()).unwrap();
+        let inodes = record.seal.inodes_used;
+        let sealed = immutable(path, inodes);
+        assert!(sealed.len() > 2 && sealed.contains(&ANCHOR_INO) && sealed.contains(&UNDO_INO));
+        let features = || {
+            let summary = tool("dumpe2fs", &["-h", &partition]);
+            let summary = String::from_utf8(summary).unwrap();
+            let features = summary
+                .lines()
+                .find(|line| line.starts_with("Filesystem features:"));
+            features.unwrap().to_string()
+        };
+
+        if stuck {
+            // A finalization that keeps its claim to the partition while `tune2fs` runs,
+            // as every one did that went by releases of fswitch before this one: `tune2fs`
+            // takes no block device that another has claimed, and the finalization stops
+            // there, with the files unsealed, the anchor gone and no journal.
+            let held = Held(Arc::clone(&device));
+            let failed = migrate_finalize(held, path, host(Some(&undo)), true);
+            let Err(MigrateError::Interrupted {
+                step: "adding the journal",
+                resume: "finalize",
+                source,
+            }) = failed
+            else {
+                panic!("{failed:?}")
+            };
+            assert!(source.to_string().contains("busy"), "{source}");
+            assert!(!features().contains("has_journal"), "{}", features());
+            assert_eq!(immutable(path, inodes), [ANCHOR_INO, UNDO_INO]);
+            let kept = String::from_utf8(debugfs(path, "ls -p /.fswitch")).unwrap();
+            assert!(
+                kept.contains("/undo/") && !kept.contains("/ntfs-anchor/"),
+                "{kept}"
+            );
+            let anchor = String::from_utf8(debugfs(path, "testi <13>")).unwrap();
+            assert_eq!(anchor, "Inode 13 is not in use\n");
+            let state = |record: &[u8]| UndoRecord::parse(record).unwrap().state;
+            assert_eq!(state(&fs::read(&undo).unwrap()), UndoState::Finalizing);
+            let on_volume = debugfs(path, "cat /.fswitch/undo");
+            assert_eq!(state(&on_volume), UndoState::Finalizing);
+        }
+
+        // Doing it, or doing it once more, is all that it takes: on the first attempt for
+        // a partition that nothing was begun on.
+        let device = Arc::try_unwrap(device).unwrap();
+        let report = migrate_finalize(device, path, host(Some(&undo)), true).unwrap();
+        let (unsealed, zeroed) = match stuck {
+            true => (0, 0),
+            false => (sealed.len() as u64 - 2, 4),
+        };
+        assert_eq!(report.resumed, stuck, "{report:?}");
+        assert_eq!(report.files_unsealed, unsealed, "{report:?}");
+        assert_eq!(report.tails_zeroed, zeroed, "{report:?}");
+        assert!(report.warnings.is_empty() && !undo.exists(), "{report:?}");
+        assert_finalized(path, &root, &files, inodes);
+        // There is nothing left to finalize, and nothing that would lead back.
+        let device = OsDevice::open(path).unwrap();
+        let rolled = migrate_rollback(&device, path, host(None));
+        assert!(matches!(rolled, Err(MigrateError::NoUndo)), "{rolled:?}");
+        let again = migrate_finalize(device, path, host(None), true);
+        assert!(
+            matches!(again, Err(MigrateError::NotInProbation(_))),
+            "{again:?}"
+        );
+        drop(attached);
+    };
+    finalized("loop-finalize", false);
+    finalized("loop-stuck", true);
 }
