@@ -84,4 +84,4 @@ Windows browser downloads often carry `Zone.Identifier` alternate data streams. 
 
 ## License
 
-Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under the [MIT License](LICENSE).
