@@ -6,8 +6,8 @@ use std::mem;
 use std::ops::Range;
 
 use crate::ntfs_core::{
-    AttrType, Content as Stored, Diagnostic, File, Hibernation, LogFileState, ReparseKind, Stream,
-    VolumeInformation, VolumeModel,
+    AttrType, Content as Stored, Diagnostic, File, Hibernation, InterixKind, LogFileState,
+    ReparseKind, Stream, VolumeInformation, VolumeModel,
 };
 use crate::ntfs_ops::{AuditReport, Finding, Issue, PathIndex, Severity};
 
@@ -294,6 +294,8 @@ fn contents(file: &File) -> u64 {
 struct Notes {
     /// Junctions and absolute symlinks.
     absolute: Listed,
+    /// Symlinks as Interix and ntfs-3g keep them, which become symlinks of ext4.
+    interix: Listed,
     /// Alternate data streams that are left out.
     dropped: Listed,
     /// Bytes that the LZNT1-compressed streams expand to.
@@ -509,6 +511,9 @@ pub(crate) struct Triage {
     /// Junctions and absolute symlinks, which are carried over with targets that lead
     /// nowhere on Linux.
     pub(crate) absolute: Listed,
+    /// Interix symlinks, which are carried over as the symlinks that ntfs-3g shows them as,
+    /// and not as the files that Windows and the kernel's ntfs3 do.
+    pub(crate) interix: Listed,
 }
 
 /// Examines every file of the volume as [`walk`] does for a conversion that is asked for
@@ -522,6 +527,7 @@ pub(crate) fn triage(model: &VolumeModel, index: &PathIndex) -> Triage {
         shape: Shape::of(model),
         blocked: tally.0.into_iter().collect(),
         absolute: notes.absolute,
+        interix: notes.interix,
     }
 }
 
@@ -579,6 +585,10 @@ pub(crate) fn walk<'m>(
         "junctions and absolute symlinks that keep their Windows targets, which lead nowhere \
          on Linux",
     );
+    note(
+        notes.interix.count,
+        "Interix symlinks from ntfs-3g that become ext4 symlinks",
+    );
     let Listed {
         count, examples, ..
     } = notes.dropped;
@@ -622,10 +632,17 @@ fn examine<'m>(
         notes.compressed = compressed.fold(notes.compressed, expanded);
     }
     // WSL 1 and the kernel's ntfs3 keep a FIFO, a socket or a device node as a file that
-    // only its mode tells from any other, and whose contents mean nothing.
+    // only its mode tells from any other, and whose contents mean nothing. WSL 2 gives one a
+    // reparse tag as well, and Interix and ntfs-3g keep the numbers of a device node as the
+    // contents of a file. Whichever of them say so, the file is the one special file.
     let special =
         |mode: u32| matches!(mode & S_IFMT, 0o010_000 | 0o020_000 | 0o060_000 | 0o140_000);
-    if file.wsl.mode.is_some_and(special) {
+    let reparse = file.reparse.as_ref().map(|reparse| &reparse.kind);
+    let device = matches!(
+        file.interix,
+        Some(InterixKind::CharDevice { .. } | InterixKind::BlockDevice { .. })
+    );
+    if file.wsl.mode.is_some_and(special) || device || reparse == Some(&ReparseKind::WslSpecial) {
         block(Blocker::SpecialFile);
     }
     let alternate = || data().filter(|stream| !stream.name.units().is_empty());
@@ -643,8 +660,12 @@ fn examine<'m>(
     }
 
     let text = |target: &crate::ntfs_core::NtfsName| String::from_utf16(target.units()).ok();
-    let target = match file.reparse.as_ref().map(|reparse| &reparse.kind) {
-        None => None,
+    let target = match reparse {
+        // What Interix has for a target is a path as Linux writes them, separators and all.
+        None => match &file.interix {
+            Some(InterixKind::Symlink { target }) => Some(text(target).map(String::into_bytes)),
+            _ => None,
+        },
         // A path from the link's own directory means the same on Linux, separators aside.
         Some(ReparseKind::Symlink {
             target,
@@ -655,6 +676,8 @@ fn examine<'m>(
             Some(text(target).map(String::into_bytes))
         }
         Some(ReparseKind::WslSymlink { target }) => Some(Some(target.to_vec())),
+        // Reported above, as the special file that it is.
+        Some(ReparseKind::WslSpecial) => None,
         Some(kind) => {
             block(match kind {
                 // The unnamed stream is a hole as large as what the file expands to.
@@ -678,6 +701,10 @@ fn examine<'m>(
             block(Blocker::Link);
             Vec::new()
         });
+        // Only a link that is carried over is one to say so of.
+        if file.interix.is_some() && !target.is_empty() {
+            notes.interix.add(contents(file), path);
+        }
         return (Kind::Symlink, Content::Link(target.into()));
     }
     if file.is_directory {

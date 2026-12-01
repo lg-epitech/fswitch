@@ -19,8 +19,8 @@ mod runlist;
 mod stream;
 
 pub use attr::{
-    AttrType, Content, FileName, FileRef, NameError, Namespace, NonResident, NtfsName, ReparseKind,
-    ReparsePoint, StandardInformation, Stream, VolumeInformation, WslMetadata,
+    AttrType, Content, FileName, FileRef, InterixKind, NameError, Namespace, NonResident, NtfsName,
+    ReparseKind, ReparsePoint, StandardInformation, Stream, VolumeInformation, WslMetadata,
 };
 pub use bitmap::ClusterBitmap;
 pub use boot::{BootError, BootSector};

@@ -274,6 +274,9 @@ pub enum ReparseKind {
     Dedup,
     /// Cloud Files placeholder (OneDrive and the like).
     Cloud,
+    /// A socket, FIFO or device node as WSL keeps them: a file that only its tag tells from
+    /// any other.
+    WslSpecial,
     Unknown,
 }
 
@@ -301,6 +304,8 @@ impl ReparsePoint {
             0x8000_0013 => ReparseKind::Dedup,
             // IO_REPARSE_TAG_CLOUD and its fifteen numbered variants.
             tag if tag & 0xFFFF_0FFF == 0x9000_001A => ReparseKind::Cloud,
+            // IO_REPARSE_TAG_AF_UNIX, LX_FIFO, LX_CHR and LX_BLK.
+            0x8000_0023..=0x8000_0026 => ReparseKind::WslSpecial,
             _ => ReparseKind::Unknown,
         };
         Some(Self { tag, kind })
@@ -320,6 +325,65 @@ fn substitute_name(data: &[u8], buffer: usize) -> Option<NtfsName> {
     Some(NtfsName::from_le_bytes(
         data.get(buffer + offset..)?.get(..len)?,
     ))
+}
+
+/// What Interix made of a file with the system attribute by the first bytes of its contents,
+/// and ntfs-3g makes of one to this day: a symlink or a device node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InterixKind {
+    /// `target` is the POSIX path that the link leads to.
+    Symlink {
+        target: NtfsName,
+    },
+    CharDevice {
+        major: u64,
+        minor: u64,
+    },
+    BlockDevice {
+        major: u64,
+        minor: u64,
+    },
+}
+
+impl InterixKind {
+    /// How many bytes of a file's contents say whether it is any of these.
+    pub(crate) const MAGIC_LEN: usize = 8;
+    const SYMLINK: &[u8; Self::MAGIC_LEN] = b"IntxLNK\x01";
+    const CHAR_DEVICE: &[u8; Self::MAGIC_LEN] = b"IntxCHR\0";
+    const BLOCK_DEVICE: &[u8; Self::MAGIC_LEN] = b"IntxBLK\0";
+
+    /// Whether contents that start with `magic` can be any of these at all.
+    pub(crate) fn is_magic(magic: &[u8]) -> bool {
+        [Self::SYMLINK, Self::CHAR_DEVICE, Self::BLOCK_DEVICE]
+            .iter()
+            .any(|known| magic == &known[..])
+    }
+
+    /// Tells what the contents of a file with the system attribute make it, if anything
+    /// but a regular file.
+    ///
+    /// A device node is its two numbers and nothing else. A symlink is a target of whole
+    /// UTF-16 that holds no NUL: anything else that starts like one is taken for the
+    /// contents of a file that happens to.
+    pub(crate) fn parse(contents: &[u8]) -> Option<Self> {
+        let (magic, rest) = contents.split_first_chunk::<{ Self::MAGIC_LEN }>()?;
+        let device = || match rest.len() {
+            16 => Some((le::u64(rest, 0)?, le::u64(rest, 8)?)),
+            _ => None,
+        };
+        match magic {
+            Self::SYMLINK => {
+                let target = NtfsName::from_le_bytes(rest);
+                let whole = !rest.is_empty() && rest.len().is_multiple_of(2);
+                let mut text = char::decode_utf16(target.units().iter().copied());
+                let sound = whole && text.all(|unit| unit.is_ok_and(|c| c != '\0'));
+                sound.then_some(Self::Symlink { target })
+            }
+            Self::CHAR_DEVICE => device().map(|(major, minor)| Self::CharDevice { major, minor }),
+            Self::BLOCK_DEVICE => device().map(|(major, minor)| Self::BlockDevice { major, minor }),
+            _ => None,
+        }
+    }
 }
 
 /// Linux ownership and mode that WSL stores in `$EA`; each part is optional.
@@ -484,15 +548,17 @@ mod tests {
         assert_eq!(kind(&reparse(0x8000_0013, &[])), Some(ReparseKind::Dedup));
         assert_eq!(kind(&reparse(0x9000_001A, &[])), Some(ReparseKind::Cloud));
         assert_eq!(kind(&reparse(0x9000_601A, &[])), Some(ReparseKind::Cloud));
-        // An AF_UNIX socket: a tag the engine has no use for keeps its number.
-        let socket = ReparsePoint {
-            tag: 0x8000_0023,
+        // A socket, a FIFO and the two kinds of device node, as WSL tags them.
+        for tag in 0x8000_0023..=0x8000_0026 {
+            assert_eq!(kind(&reparse(tag, &[])), Some(ReparseKind::WslSpecial));
+        }
+        // An app execution alias: a tag the engine has no use for keeps its number.
+        let alias = ReparsePoint {
+            tag: 0x8000_001B,
             kind: ReparseKind::Unknown,
         };
-        assert_eq!(
-            ReparsePoint::parse(&reparse(0x8000_0023, &[])),
-            Some(socket)
-        );
+        assert_eq!(ReparsePoint::parse(&reparse(0x8000_001B, &[])), Some(alias));
+        assert_eq!(kind(&reparse(0x8000_0027, &[])), Some(ReparseKind::Unknown));
 
         // A third-party tag keeps its owner's GUID between the header and the data.
         let third_party = [
@@ -531,6 +597,46 @@ mod tests {
         odd[2] -= 1;
         assert_eq!(kind(&reparse(0xA000_000C, &odd)), None);
         assert_eq!(kind(&reparse(0x8000_0017, &[0; 16])[..20]), None);
+    }
+
+    #[test]
+    fn tells_interix_files_from_what_only_starts_like_one() {
+        let parse = |magic: &[u8; 8], rest: &[u8]| InterixKind::parse(&[magic, rest].concat());
+        let link = |rest: &[u8]| parse(b"IntxLNK\x01", rest);
+        let target = NtfsName::from_le_bytes(&utf16("../a dir/\"café\" 🦀"));
+        assert_eq!(
+            link(&utf16("../a dir/\"café\" 🦀")),
+            Some(InterixKind::Symlink { target })
+        );
+        // No target at all, half a code unit, half a surrogate pair, and a NUL.
+        assert_eq!(link(&[]), None);
+        assert_eq!(link(b"abc"), None);
+        assert_eq!(link(&[0x61, 0, 0x3E, 0xD8]), None);
+        assert_eq!(link(&[0x61, 0, 0, 0, 0x62, 0]), None);
+        // The byte that ends the magic is part of it.
+        assert_eq!(parse(b"IntxLNK\0", &utf16("target")), None);
+        assert_eq!(InterixKind::parse(b"IntxLNK"), None);
+
+        let numbers = [&5u64.to_le_bytes()[..], &(1u64 << 40).to_le_bytes()].concat();
+        let (major, minor) = (5, 1 << 40);
+        assert_eq!(
+            parse(b"IntxCHR\0", &numbers),
+            Some(InterixKind::CharDevice { major, minor })
+        );
+        assert_eq!(
+            parse(b"IntxBLK\0", &numbers),
+            Some(InterixKind::BlockDevice { major, minor })
+        );
+        // A device node is 24 bytes, not one less and not one more.
+        assert_eq!(parse(b"IntxCHR\0", &numbers[..15]), None);
+        assert_eq!(parse(b"IntxBLK\0", &[&numbers[..], &[0]].concat()), None);
+        assert_eq!(parse(b"IntxCHR\x01", &numbers), None);
+
+        for magic in [b"IntxLNK\x01", b"IntxCHR\0", b"IntxBLK\0"] {
+            assert!(InterixKind::is_magic(magic));
+        }
+        assert!(!InterixKind::is_magic(b"IntxLNK\0"));
+        assert!(!InterixKind::is_magic(b"IntxLNK"));
     }
 
     #[test]

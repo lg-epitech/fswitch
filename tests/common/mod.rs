@@ -310,6 +310,25 @@ pub(crate) fn symlink(target: &str) -> Vec<u8> {
     resident(0xC0, "", &value)
 }
 
+/// The `$REPARSE_POINT` of a file that is nothing but its `tag`, as WSL leaves a socket, a
+/// FIFO or a device node.
+pub(crate) fn tagged(tag: u32) -> Vec<u8> {
+    resident(0xC0, "", &[tag.to_le_bytes(), [0; 4]].concat())
+}
+
+/// The contents of the file that Interix keeps a symlink to `target` as, and ntfs-3g after it.
+pub(crate) fn interix_link(target: &str) -> Vec<u8> {
+    [&b"IntxLNK\x01"[..], &utf16(target)].concat()
+}
+
+/// Gives the file called `name` the system attribute, without which ntfs-3g takes no file
+/// for anything that Interix made of one.
+pub(crate) fn mark_system(volume: &mut MemReader, model: &VolumeModel, name: &str) {
+    let record = record_offset(model, named(model, name).record);
+    let info = attribute_offset(volume, record, 0x10) + 0x18;
+    volume.0[info + 32] |= 0x04;
+}
+
 /// An in-use NTFS 3.1 file record with sequence number 1; `base` is zero for a base record.
 /// Each attribute is identified by its position among `attributes`.
 pub(crate) fn file_record(number: u64, base: u64, attributes: &[Vec<u8>]) -> Vec<u8> {

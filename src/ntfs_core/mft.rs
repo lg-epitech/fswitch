@@ -1,13 +1,13 @@
 //! `$MFT`: bootstrap from record 0, bulk scan, and stitching of records into files.
 
 use std::mem;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use rayon::prelude::*;
 
 use crate::ntfs_core::attr::{
-    AttrType, Content, FileName, FileRef, NonResident, NtfsName, ReparsePoint, StandardInformation,
-    Stream, WslMetadata,
+    AttrType, Content, FileName, FileRef, InterixKind, NonResident, NtfsName, ReparsePoint,
+    StandardInformation, Stream, WslMetadata,
 };
 use crate::ntfs_core::bitmap::stored_len;
 use crate::ntfs_core::stream::{read_at_most, read_stream_range, zeroed};
@@ -31,6 +31,12 @@ const RESERVED: Range<u64> = 16..24;
 const IN_USE: u16 = 0x0001;
 const DIRECTORY: u16 = 0x0002;
 const END_OF_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+/// `FILE_ATTRIBUTE_SYSTEM`, which Interix sets on what is no regular file.
+const SYSTEM: u32 = 0x0004;
+/// The sizes that an Interix symlink or device node can have: the magic and a UTF-16 code
+/// unit at the least, and at the most the magic and a path of as many units as ntfs-3g
+/// writes, which is `PATH_MAX`.
+const INTERIX_SIZES: RangeInclusive<u64> = 10..=8200;
 
 /// One in-use MFT record: either a file's base record or an extension holding more of its
 /// attributes.
@@ -146,6 +152,7 @@ pub(crate) fn load(
             names: Vec::new(),
             streams: Vec::new(),
             reparse: None,
+            interix: None,
             wsl: WslMetadata::default(),
         };
         assemble(&mut file, extents, diagnostics);
@@ -163,6 +170,7 @@ pub(crate) fn load(
         let ea = file.stream(AttrType::EA, "");
         let wsl = decode(reader, boot, number, ea, WslMetadata::parse, diagnostics);
         file.wsl = wsl.unwrap_or_default();
+        file.interix = interix(reader, boot, &file, diagnostics);
         files.push(file);
     }
     // Whatever is left extends a base record that never claimed it, or not all of it.
@@ -894,6 +902,54 @@ fn decode<T>(
     decoded
         .map_err(|diagnostic| diagnostics.push(diagnostic))
         .ok()
+}
+
+/// Tells whether `file` is a symlink or a device node as Interix and ntfs-3g keep them: a
+/// file with the system attribute, whose contents say which. Only such a file has anything
+/// of its contents read, and unless they start as those of one do, no more than their first
+/// eight bytes.
+///
+/// A FIFO and a socket are a file with the attribute and nothing or one byte in it, which is
+/// what any number of files are that Windows keeps for itself. They stay files.
+fn interix(
+    reader: &dyn BlockReader,
+    boot: &BootSector,
+    file: &File,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<InterixKind> {
+    let system = |info: StandardInformation| info.dos_attributes & SYSTEM != 0;
+    // A reparse point is what its tag says, whether or not the tag could be read.
+    let reparse = file.stream(AttrType::REPARSE_POINT, "").is_some();
+    if file.is_directory || reparse || !file.standard_info.is_some_and(system) {
+        return None;
+    }
+    let stream = file.stream(AttrType::DATA, "")?;
+    if stream.compressed || stream.encrypted || !INTERIX_SIZES.contains(&stream.size()) {
+        return None;
+    }
+    let contents = match &stream.content {
+        Content::Resident(contents) => return InterixKind::parse(contents),
+        Content::NonResident(_) => {
+            let mut magic = [0; InterixKind::MAGIC_LEN];
+            let read = read_stream_range(reader, boot, stream, 0, &mut magic);
+            read.and_then(|read| {
+                if InterixKind::is_magic(&magic[..read]) {
+                    read_at_most(reader, boot, stream, *INTERIX_SIZES.end()).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+        }
+    };
+    match contents {
+        Ok(contents) => InterixKind::parse(&contents?),
+        // There is no telling what the file is, and it is not taken for a regular one.
+        Err(error) => {
+            let (record, ty) = (file.record, AttrType::DATA);
+            diagnostics.push(Diagnostic::UnreadableStream { record, ty, error });
+            None
+        }
+    }
 }
 
 #[cfg(test)]

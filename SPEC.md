@@ -175,6 +175,7 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 | Timestamps (100 ns since 1601) | Nanosecond `atime`/`mtime`/`ctime` + `i_crtime` (extra inode epoch bits) |
 | WSL `$EA` (`LXUID`/`LXGID`/`LXMOD`) | Native `uid`/`gid`/`mode`; fallback to `--uid`/`--gid`/`--umask` |
 | Relative & WSL symlinks | Native fast/block symlinks; Windows absolute symlinks/junctions reported & mapped with raw target |
+| Interix symlinks (`ntfs-3g`: `FILE_ATTRIBUTE_SYSTEM` file whose `$DATA` is `IntxLNK\1` + a UTF-16LE POSIX path) | Native fast/block symlinks with the target as it stands, reported; the file's own clusters stay pinned in `ntfs-anchor` until `finalize`. Only valid UTF-16 without NUL counts, and a magic-less 0- or 1-byte system file (an Interix FIFO or socket) stays a regular file |
 | `$BadClus:$Bad` | Refused by default; opt-in `--map-bad-blocks` pins into `EXT4_BAD_INO` |
 | Windows system files (`System Volume Information`, `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`) | Excluded from ext4 namespace by default (`--include-system` overrides); clusters pinned in `ntfs-anchor` until `finalize`, then freed |
 | Alternate Data Streams (ADS) | Non-trivial ADS refused by default (`--drop-zone-identifier` drops `Zone.Identifier`; `--drop-ads` logs all dropped streams; xattr mapping in v1.1) |
@@ -193,6 +194,7 @@ Features are set explicitly (never inherited from `/etc/mke2fs.conf`):
 - More than 65,000 links to one inode: a file with as many names, or a directory with over 64,998 subdirectories (linear directories have no `dir_nlink` escape before `finalize`).
 - Cluster size `< 4 KiB` or non-multiple of `4 KiB` *(relocation fallback deferred)*.
 - EFS-encrypted files, Windows dedup reparse points, cloud placeholders (`IO_REPARSE_TAG_CLOUD*`), or unknown reparse tags.
+- FIFOs, sockets and device nodes: `$LXMOD` modes (WSL 1, `ntfs3`), `IO_REPARSE_TAG_AF_UNIX`/`LX_FIFO`/`LX_CHR`/`LX_BLK` (WSL 2), and Interix `IntxCHR`/`IntxBLK` device nodes (`ntfs-3g`).
 - LZNT1 or WOF/CompactOS compressed files in v1 *(reported with uncompressed byte count; LZNT1 inline decompression in v1.1, WOF in v2)*.
 - Filenames expanding to `> 255` UTF-8 bytes, containing `/` or `\0`, or unpaired UTF-16 surrogates *(refuse with list; optional `--name-policy=escape`)*.
 - Insufficient free space: require `metadata + relocated + resident + undo + reserve`, where `reserve = max(0.25 × staging_need, min(64 MiB, total / 8))`: the 64 MiB floor shrinks to an eighth of a volume smaller than 512 MiB.
@@ -208,6 +210,7 @@ Before touching $H$, all staging writes target strictly `(NTFS_free \ H)`, enfor
 3. **`dumpe2fs`** free-block ranges independently confirm **Invariant P** (`NTFS_allocated ⊆ ext4_allocated`).
 4. **Kernel read-only mount** (`mount -t ext4 -o ro,noload`) succeeds and matches the `VolumeModel` manifest:
    - Every path, file type, logical size, hard-link group, and timestamp matches.
+   - Every symlink's target, as `readlink` returns it, equals byte for byte the target re-derived from the NTFS record (reparse point or Interix file), independently of the plan. For an image file, `debugfs` stands in for the kernel: the target it prints for a fast symlink, or the block it names for a longer one.
    - **100% normalized FIEMAP interval check** on untouched files (accounting for run splitting/coalescing) proves physical LBAs match NTFS runlists 1:1, and every VDL-truncated tail reports `FIEMAP_EXTENT_UNWRITTEN`.
    - **100% BLAKE3 content hash comparison** (independent read from kernel ext4 vs `ntfs_core`) for every relocated, resident, decompressed, and VDL-truncated file, plus 1% random sample of untouched files (`--verify=full` hashes 100%).
 5. **Source fingerprint re-check:** Re-hash VBR, `$MFT`, `$Bitmap`, `$LogFile` restart area, and `$Volume` flags; abort if anything changed since `PLANNED`.

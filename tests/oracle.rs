@@ -22,9 +22,9 @@ use fswitch::ntfs_core::{AttrType, BlockReader, Content, FileReader, MemReader, 
 use fswitch::ntfs_ops::{PathIndex, audit};
 
 use crate::common::{
-    CLUSTER, RECORD, attribute_offset, attributes, ea, file_record, first_run, format, fresh, mark,
-    mark_bad, named, non_resident, ntfscp, open, pattern, populated, put, record_offset, resident,
-    rewrite, symlink, tool, write,
+    CLUSTER, RECORD, attribute_offset, attributes, ea, file_record, first_run, format, fresh,
+    interix_link, mark, mark_bad, mark_system, named, non_resident, ntfscp, open, pattern,
+    populated, put, record_offset, resident, rewrite, symlink, tool, write,
 };
 
 fn scratch(name: &str) -> PathBuf {
@@ -367,8 +367,22 @@ fn every_kind_of_file_arrives_as_ntfs_had_it() {
     for link in ["relative", "absolute", "long"] {
         ntfscp(&image, link, None, b"");
     }
+    // Symlinks as ntfs-3g makes them, which are files to Windows: one whose target an inode
+    // holds, one whose target takes a block, and one that NTFS itself has no room for in
+    // the record, and keeps in a cluster.
+    let interix = [
+        ("interix", "docs/a \"b\" 'c'/né.txt".to_string()),
+        ("interix-block", "docs/sub/../".repeat(8) + "\"a note\".txt"),
+        ("interix-far", "docs/sub/../".repeat(40) + "note.txt"),
+    ];
+    for (name, target) in &interix {
+        ntfscp(&image, name, None, &interix_link(target));
+    }
     let mut volume = MemReader(fs::read(&image).unwrap());
     let model = open(&volume);
+    for (name, _) in &interix {
+        mark_system(&mut volume, &model, name);
+    }
 
     // Only the start of vdl.bin was ever written: the rest of it reads as zeroes, whatever
     // its clusters hold.
@@ -434,9 +448,13 @@ fn every_kind_of_file_arrives_as_ntfs_had_it() {
     // Copied: the three files that NTFS keeps in their records, and the block that the
     // valid data of vdl.bin ends in.
     assert_eq!(plan.budget.bytes_relocated, 4 * BLOCK_SIZE);
-    let [excluded, absolute, dropped, _] = &plan.budget.warnings[..] else {
+    let [excluded, absolute, carried, dropped, _] = &plan.budget.warnings[..] else {
         panic!("{:?}", plan.budget.warnings)
     };
+    assert_eq!(
+        carried,
+        "Interix symlinks from ntfs-3g that become ext4 symlinks: 3"
+    );
     assert!(
         excluded.starts_with("Windows system files") && excluded.ends_with(": 1"),
         "{excluded}"
@@ -469,6 +487,9 @@ fn every_kind_of_file_arrives_as_ntfs_had_it() {
     ));
     files.push(("/owned.bin", owned));
     files.push(("/long", long_target.clone().into_bytes()));
+    // `debugfs` reads the target of a symlink that takes a block as it reads a file.
+    files.push(("/interix-block", interix[1].1.clone().into_bytes()));
+    files.push(("/interix-far", interix[2].1.clone().into_bytes()));
     for (path, contents) in &files {
         assert!(
             debugfs(&ext4, &format!("cat {path}")) == *contents,
@@ -553,6 +574,27 @@ fn every_kind_of_file_arrives_as_ntfs_had_it() {
     );
     assert!(stat_of("/absolute").contains("Fast link dest: \"\\??\\C:\\Users\"\n"));
     assert!(stat_of("/long").contains("Type: symlink    Mode:  0777   Flags: 0x80000\n"));
+    // What ntfs-3g read as a symlink is one, with the target as it stood: nothing in it is
+    // a separator to turn, and nothing of the file that held it is left to read.
+    let fast = stat_of("/interix");
+    assert!(
+        fast.contains("Type: symlink    Mode:  0777   Flags: 0x0\n")
+            && fast.contains(&format!("Size: {}\n", interix[0].1.len())),
+        "{fast}"
+    );
+    assert!(
+        fast.contains(&format!("Fast link dest: \"{}\"\n", interix[0].1)),
+        "{fast}"
+    );
+    for (name, target) in &interix[1..] {
+        let slow = stat(&ext4, &format!("/{name}"));
+        assert!(
+            slow.contains("Type: symlink    Mode:  0777   Flags: 0x80000\n")
+                && slow.contains(&format!("Size: {}\n", target.len()))
+                && slow.contains("Blockcount: 8\n"),
+            "{slow}"
+        );
+    }
 
     // The page file is not carried over, and yet none of its clusters is free to take:
     // the anchor holds them, along with everything else that only NTFS knows of.
@@ -578,6 +620,9 @@ fn every_kind_of_file_arrives_as_ntfs_had_it() {
             "relative",
             "absolute",
             "long",
+            "interix",
+            "interix-block",
+            "interix-far",
         ]
     );
     let anchor = extents(&ext4, "/.fswitch/ntfs-anchor").1;
@@ -586,6 +631,21 @@ fn every_kind_of_file_arrives_as_ntfs_had_it() {
         held.physical <= page.physical && page.physical + page.len <= held.physical + held.len
     };
     assert!(anchor.iter().any(holds), "{anchor:?} lacks {page:?}");
+    // So does it hold the cluster that NTFS keeps the longest of the Interix links in: the
+    // symlink has a block of its own, and NTFS still has its file where it was.
+    let far = runs(&model, "interix-far")[0];
+    let holds = |held: &Mapped| {
+        held.physical <= far.physical && far.physical + far.len <= held.physical + held.len
+    };
+    assert!(anchor.iter().any(holds), "{anchor:?} lacks {far:?}");
+    let [block] = extents(&ext4, "/interix-far").1[..] else {
+        panic!("{:?}", extents(&ext4, "/interix-far"))
+    };
+    assert_eq!((block.logical, block.len, block.unwritten), (0, 1, false));
+    assert_eq!(
+        overlap(&plan.ntfs_allocated, &(block.physical..block.physical + 1)),
+        None
+    );
     let anchor = stat_of("/.fswitch/ntfs-anchor");
     assert!(
         anchor.contains("Mode:  0400   Flags: 0x80010\n"),

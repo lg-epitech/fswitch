@@ -185,7 +185,8 @@ pub enum Feature {
     Link,
     /// More links than ext4 counts for a file, or for a directory without a hash tree.
     TooManyLinks,
-    /// A FIFO, socket or device node, as WSL 1 and the kernel's ntfs3 mark them in `$LXMOD`.
+    /// A FIFO, socket or device node, as WSL 1 and the kernel's ntfs3 mark them in `$LXMOD`,
+    /// WSL 2 by a reparse tag, and Interix and ntfs-3g a device node by its contents.
     SpecialFile,
     /// A file of more bytes than an ext4 file holds.
     TooLarge,
@@ -195,6 +196,10 @@ pub enum Feature {
     ZoneIdentifier,
     /// A junction or absolute symlink, whose target only means something to Windows.
     AbsoluteLink,
+    /// A symlink as Interix and ntfs-3g keep one, in the contents of a file with the system
+    /// attribute. A conversion makes it the symlink that ntfs-3g shows, where Windows and
+    /// the kernel's ntfs3 show the file.
+    InterixSymlink,
 }
 
 /// Every reason that a plan has to refuse a file is one that an audit reports, under the
@@ -695,6 +700,7 @@ fn readiness(model: &VolumeModel, index: &PathIndex, report: &mut AuditReport) {
         shape,
         blocked,
         absolute,
+        interix,
     } = triage(model, index);
     if let Some(cluster_size) = shape.cluster_size {
         let message = format!("clusters of {cluster_size} bytes are no multiple of 4096");
@@ -718,8 +724,15 @@ fn readiness(model: &VolumeModel, index: &PathIndex, report: &mut AuditReport) {
         "junctions and absolute symlinks, whose targets stay as they are",
         absolute,
     );
-    let absolute = Some(absolute).filter(|(.., listed)| listed.count != 0);
-    for (severity, feature, what, listed) in blocked.chain(absolute) {
+    let interix = (
+        Severity::Info,
+        Feature::InterixSymlink,
+        "Interix symlinks from ntfs-3g, which become ext4 symlinks",
+        interix,
+    );
+    let carried = [absolute, interix].into_iter();
+    let carried = carried.filter(|(.., listed)| listed.count != 0);
+    for (severity, feature, what, listed) in blocked.chain(carried) {
         let Listed {
             count: files,
             bytes,

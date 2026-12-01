@@ -24,12 +24,12 @@ use fswitch::migrate::{
     UndoRecord, UndoSource, UndoState, migrate_finalize, migrate_recover, migrate_rollback,
     migrate_run, retype,
 };
-use fswitch::ntfs_core::{AttrType, BlockReader, FileReader, MemReader};
+use fswitch::ntfs_core::{AttrType, BlockReader, FileReader, InterixKind, MemReader};
 use fswitch::ntfs_ops::{PathIndex, audit};
 
 use crate::common::{
-    CLUSTER, first_run, format, mark, named, non_resident, ntfscp, open, pattern, populated,
-    resident, rewrite, symlink, tool,
+    CLUSTER, first_run, format, interix_link, mark, mark_system, named, non_resident, ntfscp, open,
+    pattern, populated, resident, rewrite, symlink, tool,
 };
 
 const BLOCK: usize = BLOCK_SIZE as usize;
@@ -56,10 +56,67 @@ fn host(file: Option<&Path>) -> UndoHost<'_> {
     file.map_or(UndoHost::Dir(Path::new(nowhere)), UndoHost::File)
 }
 
+/// Where each of the symlinks that [`fixture`] makes leads: one as Windows writes them and
+/// one as WSL does, too long for an inode to hold, and three as ntfs-3g does, in files that
+/// Interix would have read as it does. Of those, one has a target that an inode holds,
+/// which no shell would take as it stands, and that of the last takes more room than its
+/// record has, so that NTFS keeps it in a cluster.
+fn links() -> [(&'static str, String); 5] {
+    let long = "docs/sub/../".repeat(8);
+    [
+        ("/relative", "docs/note.txt".into()),
+        ("/long", long.clone() + "note.txt"),
+        ("/interix", "docs/\"a b\"\n'c' \\ né.txt".into()),
+        ("/interix-block", long + "\"a note\"\n.txt"),
+        ("/interix-far", "docs/sub/../".repeat(40) + "note.txt"),
+    ]
+}
+
+/// Asserts that every symlink of [`fixture`] is one in the ext4 filesystem at `image`, and
+/// leads where it did, by what `debugfs` prints of the inode or reads of its block.
+fn assert_leads(image: &Path) {
+    for (path, target) in links() {
+        let stat = debugfs(image, &format!("stat {path}"));
+        let within = |all: &[u8], part: &[u8]| all.windows(part.len()).any(|at| at == part);
+        assert!(within(&stat, b"Type: symlink "), "{path}");
+        let size = format!("Size: {}\n", target.len());
+        assert!(within(&stat, size.as_bytes()), "{path}");
+        let found = if target.len() < 60 {
+            within(&stat, format!("Fast link dest: \"{target}\"\n").as_bytes())
+        } else {
+            debugfs(image, &format!("cat {path}")) == target.as_bytes()
+        };
+        assert!(found, "{path}");
+    }
+}
+
+/// The inode that the block `block` belongs to in the filesystem at `image`, as `debugfs`
+/// finds it: `None` for one that no inode has.
+fn owner(image: &Path, block: u64) -> Option<u32> {
+    let found = String::from_utf8(debugfs(image, &format!("icheck {block}"))).unwrap();
+    let row = found.lines().nth(1).unwrap_or_else(|| panic!("{found}"));
+    let (asked, owner) = row.split_once('\t').unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(asked.parse(), Ok(block), "{found}");
+    owner.trim().parse().ok()
+}
+
+/// The block that NTFS keeps the longest of the Interix links of [`fixture`] in.
+fn far_link(volume: &dyn BlockReader) -> u64 {
+    let model = open(volume);
+    let far = named(&model, "interix-far");
+    let Some(InterixKind::Symlink { target }) = &far.interix else {
+        panic!("{:?}", far.interix)
+    };
+    assert_eq!(target.to_string(), links()[4].1);
+    let clusters = first_run(&model, far.record, AttrType::DATA, "");
+    assert_eq!(clusters.end - clusters.start, 1);
+    clusters.start
+}
+
 /// Builds what [`populated`] builds in a new volume at `image`, and in its root directory
 /// what that lacks: a file of which only the start was ever written, and whose clusters past
 /// that start are a run of their own; one with a hole; one that is nothing but a hole; and
-/// two symlinks, one of them too long for an inode to hold.
+/// the symlinks of [`links`].
 /// Returns every path that leads to a regular file, with what the file reads as.
 fn fixture(image: &Path) -> Vec<(&'static str, Vec<u8>)> {
     let mut files = populated(image).files;
@@ -81,8 +138,15 @@ fn fixture(image: &Path) -> Vec<(&'static str, Vec<u8>)> {
     ntfscp(image, "hollow.bin", None, b"");
     ntfscp(image, "relative", None, b"");
     ntfscp(image, "long", None, b"");
+    let interix = &links()[2..];
+    for (path, target) in interix {
+        ntfscp(image, &path[1..], None, &interix_link(target));
+    }
     let mut volume = MemReader(fs::read(image).unwrap());
     let model = open(&volume);
+    for (path, _) in interix {
+        mark_system(&mut volume, &model, &path[1..]);
+    }
 
     // The six clusters of the file lie as they did, and are told as four and two: the two
     // hold nothing that was ever written.
@@ -300,6 +364,17 @@ fn conversion_and_rollback_return_the_volume_bit_for_bit() {
     assert_eq!(report.partition, None);
     assert_ext4(&image);
     assert_reads(&image, &files);
+    assert_leads(&image);
+    let noted = "Interix symlinks from ntfs-3g that become ext4 symlinks: 3";
+    let warnings = &report.budget.warnings;
+    assert!(
+        warnings.iter().any(|warning| warning == noted),
+        "{warnings:?}"
+    );
+    // The cluster that NTFS keeps a link in is none of the symlink's, which has a block of
+    // its own: the anchor holds it, as it holds whatever only NTFS reads.
+    let kept = far_link(&original);
+    assert_eq!(owner(&image, kept), Some(ANCHOR_INO));
     // Invariant P: nothing that NTFS has allocated is free to ext4, and none of it has
     // changed but the header.
     let converted = MemReader(fs::read(&image).unwrap());
@@ -320,6 +395,12 @@ fn conversion_and_rollback_return_the_volume_bit_for_bit() {
     let restored = MemReader(fs::read(&image).unwrap());
     assert_sound(&restored);
     ntfs.assert_restored(&restored, &original);
+    // The link is the file that it was, where it was, to the last byte of its cluster.
+    assert_eq!(far_link(&restored), kept);
+    let cluster = kept * BLOCK_SIZE..(kept + 1) * BLOCK_SIZE;
+    let link = read(&restored, &cluster);
+    assert!(link == read(&original, &cluster));
+    assert!(link.starts_with(&interix_link(&links()[4].1)));
     let probe = ["-p", "-o", "value", "-s", "TYPE", image.to_str().unwrap()];
     assert_eq!(tool("blkid", &probe), b"ntfs\n");
     // The record is spent: the volume will change, and it must never be applied again.
@@ -454,9 +535,11 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
     volume.0[slack.clone()].fill(0xDE);
     fs::write(&image, &volume.0).unwrap();
     let mft = model.boot.mft_lcn;
+    let link = far_link(&volume);
 
     let device = OsDevice::open(&image).unwrap();
     let report = migrate_run(&device, &image, &options(&undo)).unwrap();
+    assert_eq!(owner(&image, link), Some(ANCHOR_INO));
     let pinned = report.budget.bytes_anchor_pinned / BLOCK_SIZE;
     // The block is mapped where NTFS has it, stale bytes and all, and the anchor holds on
     // to what no file does.
@@ -487,6 +570,12 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
     assert_eq!(report.tails_zeroed, 4, "{report:?}");
     assert_ext4(&image);
     assert_reads(&image, &files);
+    // The symlinks lead where they did, and the cluster that NTFS kept one of them in went
+    // with the anchor: no file has it, unless the journal took it since.
+    assert_leads(&image);
+    const JOURNAL_INO: u32 = 8;
+    let holder = owner(&image, link);
+    assert!(holder.is_none_or(|ino| ino == JOURNAL_INO), "{holder:?}");
     // No file is sealed any longer, `/.fswitch` is gone, and what the anchor held is free,
     // but for what the journal took of it.
     let stat = String::from_utf8(debugfs(&image, "stat /big.bin")).unwrap();
@@ -1298,6 +1387,7 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     assert_eq!(kind().trim(), LINUX);
     assert_ext4(path);
     assert_reads(path, &files);
+    assert_leads(path);
     let preview = format!("fswitch-preview-{}-", std::process::id());
     for dir in ["/dev/mapper", "/run"] {
         let names = fs::read_dir(dir).unwrap().flatten();
@@ -1315,7 +1405,12 @@ fn partition_is_previewed_by_the_kernel_and_survives_being_mounted() {
     let refused = OsDevice::open(path);
     let sealed = fs::write(root.join("big.bin"), b"overwritten");
     let added = fs::write(root.join("added.bin"), pattern(9, 3 * CLUSTER));
+    let led = links().map(|(link, _)| fs::read_link(root.join(&link[1..])));
     tool("umount", &[mounted[1]]);
+    // Every symlink is one to the kernel, and leads where it did.
+    for ((link, target), led) in links().into_iter().zip(led) {
+        assert_eq!(led.unwrap().to_str(), Some(&target[..]), "{link}");
+    }
     let refused = refused.unwrap_err();
     assert!(matches!(refused, MigrateError::Mounted { .. }), "{refused}");
     assert_eq!(sealed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
@@ -1404,6 +1499,7 @@ fn assert_finalized(path: &Path, root: &Path, files: &[(&str, Vec<u8>)], inodes:
     // The two inodes of `/.fswitch` are free, and keep the flags that they had.
     assert_eq!(immutable(path, inodes), [ANCHOR_INO, UNDO_INO]);
     assert_reads(path, files);
+    assert_leads(path);
 
     fs::create_dir_all(root).unwrap();
     tool(
@@ -1432,8 +1528,12 @@ fn assert_finalized(path: &Path, root: &Path, files: &[(&str, Vec<u8>)], inodes:
     let replaced = fs::write(within("/big.bin"), b"overwritten");
     let replacement = fs::read(within("/docs/link.bin"));
     let added = fs::write(root.join("added.bin"), pattern(9, 3 * CLUSTER));
+    let led = links().map(|(link, _)| fs::read_link(within(link)));
     tool("umount", &[root.to_str().unwrap()]);
     assert_eq!(hidden.unwrap_err().kind(), io::ErrorKind::NotFound);
+    for ((link, target), led) in links().into_iter().zip(led) {
+        assert_eq!(led.unwrap().to_str(), Some(&target[..]), "{link}");
+    }
     for (((file, contents), read), opened) in files.iter().zip(read).zip(opened) {
         assert!(read.unwrap() == *contents, "{file}");
         opened.unwrap_or_else(|error| panic!("{file}: {error}"));

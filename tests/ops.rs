@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::{fs, iter, str};
 
-use fswitch::ext4_plan::{PlanOptions, Refusal, plan};
+use fswitch::ext4_plan::{Blocker, Body, Ext4Plan, PlanOptions, ROOT_INO, Refusal, Source, plan};
 use fswitch::ntfs_core::{
-    AttrType, BlockReader, Content, Hibernation, MemReader, Run, VolumeModel,
+    AttrType, BlockReader, Content, Diagnostic, Hibernation, InterixKind, MemReader, ReparseKind,
+    Run, VolumeModel,
 };
 use fswitch::ntfs_ops::{
     BadRange, Claimant, DuEntry, Feature, FindFilter, InspectTarget, Issue, Kind, PathIndex,
@@ -23,8 +24,9 @@ use fswitch::ntfs_ops::{
 use crate::common::{
     BadSectors, CLUSTER, LABEL, Populated, ROOT, attribute_offset, cloud, compressed,
     directory_record, ea, file_name, file_record, file_ref, first_run, index_root, install,
-    mark_bad, mkntfs, named, non_resident, ntfscp, open, pattern, put, record_offset, resident,
-    rewrite, small_file, standard_information, stream_offset, symlink, tool, utf16, write,
+    interix_link, mark_bad, mark_system, mkntfs, named, non_resident, ntfscp, open, pattern, put,
+    record_offset, resident, rewrite, small_file, standard_information, stream_offset, symlink,
+    tagged, tool, utf16, write,
 };
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -695,6 +697,247 @@ fn audit_and_plan_agree_on_what_is_in_the_way_of_a_conversion() {
         refusal => panic!("{refusal:?}"),
     });
     assert_eq!(refused.collect::<Vec<_>>(), blockers);
+}
+
+/// What ntfs-3g shows as a symlink or as a device node is one to a conversion too, and what
+/// only looks the part is the file that it is to Windows.
+#[test]
+fn interix_files_are_told_from_the_files_that_only_look_like_them() {
+    // A path as Linux writes them, with what a shell would trip over, and one that takes
+    // more bytes than a record has room for.
+    let (near, far) = ("../a dir/\"café\" 🦀", "far/".repeat(120) + "away");
+    let numbers = [1u64, 3].map(u64::to_le_bytes).concat();
+    let device = |magic: &[u8; 8]| [&magic[..], &numbers].concat();
+    let links = [("link", interix_link(near)), ("far", interix_link(&far))];
+    let devices = [
+        ("null", device(b"IntxCHR\0")),
+        ("disk", device(b"IntxBLK\0")),
+    ];
+    // A socket, a FIFO and the two kinds of device node, as WSL tags them.
+    let tags = ["af_unix", "lx_fifo", "lx_chr", "lx_blk"];
+    // Files with the system attribute that are no more than files: nothing and one byte,
+    // which is all that Interix has for a FIFO and a socket, and what any number of the
+    // files are that Windows keeps for itself; targets that are no text, and a device node
+    // with a byte too many; and two clusters that start like no Interix file.
+    let unpaired = [&b"IntxLNK\x01"[..], &[0x61, 0, 0x3E, 0xD8]].concat();
+    let system = [
+        ("fifo", Vec::new()),
+        ("socket", vec![1]),
+        ("unpaired", unpaired),
+        ("nul", interix_link("a\0b")),
+        ("odd", [interix_link("target"), vec![0]].concat()),
+        ("fat", [device(b"IntxCHR\0"), vec![0]].concat()),
+        ("plain.bin", pattern(9, 2 * CLUSTER)),
+    ];
+    // And a link in all but the attribute.
+    let unmarked = [("unmarked", interix_link(near))];
+    let build = |image: &Path, special: bool| {
+        common::fresh(image);
+        let devices = devices.iter().filter(|_| special);
+        let marked = links.iter().chain(devices).chain(&system);
+        for (name, contents) in marked.clone().chain(&unmarked) {
+            ntfscp(image, name, None, contents);
+        }
+        for name in tags.iter().filter(|_| special) {
+            ntfscp(image, name, None, b"");
+        }
+        let mut volume = MemReader(fs::read(image).unwrap());
+        let model = open(&volume);
+        for (name, _) in marked {
+            mark_system(&mut volume, &model, name);
+        }
+        for (tag, name) in (0x8000_0023..).zip(tags).filter(|_| special) {
+            rewrite(&mut volume, &model, name, |attributes| {
+                attributes.push(tagged(tag));
+                // WSL says it of a FIFO in its mode too, and it is one file for that.
+                attributes.extend((name == "lx_fifo").then(|| ea(&[("$LXMOD", 0o010_644)])));
+            });
+        }
+        volume
+    };
+
+    let volume = build(&scratch("ops-interix.img"), true);
+    let model = open(&volume);
+    assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
+    let interix = |name| named(&model, name).interix.clone();
+    let link = |name| match interix(name) {
+        Some(InterixKind::Symlink { target }) => Some(target.to_string()),
+        _ => None,
+    };
+    assert_eq!(link("link").as_deref(), Some(near));
+    assert_eq!(link("far"), Some(far.clone()));
+    let resident = |name| {
+        let data = named(&model, name).stream(AttrType::DATA, "").unwrap();
+        matches!(data.content, Content::Resident(_))
+    };
+    assert!(resident("link") && !resident("far") && !resident("plain.bin"));
+    let (major, minor) = (1, 3);
+    assert_eq!(
+        interix("null"),
+        Some(InterixKind::CharDevice { major, minor })
+    );
+    assert_eq!(
+        interix("disk"),
+        Some(InterixKind::BlockDevice { major, minor })
+    );
+    for (name, _) in system.iter().chain(&unmarked) {
+        assert_eq!(interix(name), None, "{name}");
+    }
+    for name in tags {
+        let file = named(&model, name);
+        let kind = file.reparse.as_ref().map(|reparse| &reparse.kind);
+        assert_eq!(kind, Some(&ReparseKind::WslSpecial), "{name}");
+        assert_eq!(file.interix, None, "{name}");
+    }
+
+    // Of a file that starts like none of them, no more is read than says so. One that
+    // cannot be told for what it is, is not taken for a regular file.
+    let clusters = |name| first_run(&model, named(&model, name).record, AttrType::DATA, "");
+    let unreadable = |bytes: std::ops::Range<u64>| {
+        let volume = MemReader(volume.0.clone());
+        let volume = BadSectors { volume, bad: bytes };
+        open(&volume).diagnostics
+    };
+    let second = (clusters("plain.bin").start + 1) * CLUSTER as u64;
+    assert!(unreadable(second..second + 512).is_empty());
+    let first = clusters("far").start * CLUSTER as u64;
+    let far_record = named(&model, "far").record;
+    for bad in [first..first + 512, first + 512..first + 1024] {
+        let found = unreadable(bad);
+        let [
+            Diagnostic::UnreadableStream {
+                record,
+                ty: AttrType::DATA,
+                ..
+            },
+        ] = found[..]
+        else {
+            panic!("{found:?}")
+        };
+        assert_eq!(record, far_record);
+    }
+
+    // An audit and a plan refuse the same six files, as what they are and as nothing else,
+    // and the audit says what becomes of the links.
+    let index = PathIndex::build(&model);
+    let report = audit(&volume, &model, &index);
+    let summary = report.summary;
+    assert_eq!(
+        (summary.corruptions, summary.warnings, summary.blockers),
+        (0, 0, 1),
+        "{:#?}",
+        report.findings
+    );
+    let found = |severity| {
+        let findings = report.findings.iter();
+        let found = findings.filter(move |finding| finding.severity == severity);
+        found.map(|finding| match &finding.issue {
+            Issue::Unsupported {
+                feature,
+                files,
+                examples,
+                ..
+            } => (*feature, *files, examples.clone()),
+            issue => panic!("{issue:?}"),
+        })
+    };
+    let [(Feature::SpecialFile, 6, special)] = &found(Severity::Blocker).collect::<Vec<_>>()[..]
+    else {
+        panic!("{:#?}", report.findings)
+    };
+    let known = [
+        "/null", "/disk", "/af_unix", "/lx_fifo", "/lx_chr", "/lx_blk",
+    ];
+    assert!(special.len() == 5 && special.iter().all(|path| known.contains(&&path[..])));
+    let info: Vec<_> = found(Severity::Info).collect();
+    let carried = ["/link", "/far"].map(String::from).to_vec();
+    assert_eq!(info, [(Feature::InterixSymlink, 2, carried)]);
+    let message = report.findings.iter().find(|finding| {
+        matches!(
+            finding.issue,
+            Issue::Unsupported {
+                feature: Feature::SpecialFile,
+                ..
+            }
+        )
+    });
+    let message = &message.unwrap().message;
+    assert!(message.contains("Interix"), "{message}");
+    let refused = plan(&model, &report, &index, &PlanOptions::default()).unwrap_err();
+    let [
+        Refusal::Files {
+            blocker: Blocker::SpecialFile,
+            files: 6,
+            examples,
+            ..
+        },
+    ] = &refused[..]
+    else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(examples, special);
+
+    // Without them, the volume is planned: the links as symlinks to where they led, one in
+    // its inode and one in a block, and everything else as the regular file that it is.
+    let volume = build(&scratch("ops-interix-links.img"), false);
+    let model = open(&volume);
+    let index = PathIndex::build(&model);
+    let report = audit(&volume, &model, &index);
+    assert_eq!(report.summary.blockers, 0, "{:#?}", report.findings);
+    let planned: Ext4Plan<'_> = plan(&model, &report, &index, &PlanOptions::default()).unwrap();
+    let noted = "Interix symlinks from ntfs-3g that become ext4 symlinks: 2";
+    let warnings = &planned.budget.warnings;
+    assert!(
+        warnings.iter().any(|warning| warning == noted),
+        "{warnings:?}"
+    );
+    let root = planned.inodes.iter().find(|inode| inode.ino == ROOT_INO);
+    let Body::Directory { blocks, .. } = &root.unwrap().body else {
+        panic!("{root:?}")
+    };
+    let inode = |name: &str| {
+        let mut entries = blocks.iter().flatten();
+        let entry = entries.find(|entry| entry.name == name).unwrap();
+        let inode = planned.inodes.iter().find(|inode| inode.ino == entry.ino);
+        assert_eq!(entry.kind, inode.unwrap().kind, "{name}");
+        inode.unwrap()
+    };
+    let symlink = fswitch::ext4_plan::Kind::Symlink;
+    let regular = fswitch::ext4_plan::Kind::Regular;
+    let link = inode("link");
+    let found = (link.kind, link.size, link.mode);
+    assert_eq!(found, (symlink, near.len() as u64, 0o777));
+    assert_eq!(link.body, Body::FastSymlink(near.as_bytes().into()));
+    let link = inode("far");
+    assert_eq!(
+        (link.kind, link.size, link.immutable),
+        (symlink, 484, false)
+    );
+    let Body::Extents(tree) = &link.body else {
+        panic!("{link:?}")
+    };
+    let [block] = tree.blocks().collect::<Vec<_>>()[..] else {
+        panic!("{tree:?}")
+    };
+    let staged = planned.staged.iter().find(|staged| staged.block == block);
+    let Source::Bytes(target) = &staged.unwrap().source else {
+        panic!("{staged:?}")
+    };
+    assert_eq!(&target[..], far.as_bytes());
+    // The clusters that hold the link on NTFS are none that the symlink maps.
+    let held = first_run(&model, named(&model, "far").record, AttrType::DATA, "");
+    assert!(!held.contains(&block));
+    assert!(
+        planned
+            .ntfs_allocated
+            .iter()
+            .any(|taken| taken.contains(&held.start))
+    );
+    for (name, contents) in system.iter().chain(&unmarked) {
+        let file = inode(name);
+        let found = (file.kind, file.size, file.immutable);
+        assert_eq!(found, (regular, contents.len() as u64, true), "{name}");
+    }
 }
 
 fn json(value: &impl serde::Serialize) -> serde_json::Value {

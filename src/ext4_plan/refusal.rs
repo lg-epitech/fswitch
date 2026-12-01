@@ -216,7 +216,8 @@ pub enum Blocker {
     /// More links than the 65,000 that ext4 counts: a file with as many names, or a
     /// directory with over 64,998 directories in it, each of which links back to it.
     TooManyLinks,
-    /// A FIFO, socket or device node, as WSL 1 and the kernel's ntfs3 mark them in `$LXMOD`.
+    /// A FIFO, socket or device node, as WSL 1 and the kernel's ntfs3 mark them in `$LXMOD`,
+    /// WSL 2 by a reparse tag, and Interix and ntfs-3g a device node by its contents.
     SpecialFile,
     TooLarge,
     AlternateStream,
@@ -241,7 +242,7 @@ impl Blocker {
                 "files with over 65,000 names and directories with over 64,998 directories \
                  in them, which is more links than ext4 counts without a hash tree"
             }
-            Self::SpecialFile => "FIFOs, sockets and device nodes (WSL / ntfs3)",
+            Self::SpecialFile => "FIFOs, sockets and device nodes (WSL / ntfs3 / Interix)",
             Self::TooLarge => "files larger than the 16 TiB that an ext4 file holds",
             Self::AlternateStream => {
                 "files with alternate data streams; --drop-ads leaves the streams out"

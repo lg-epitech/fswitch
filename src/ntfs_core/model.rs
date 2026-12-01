@@ -1,8 +1,8 @@
 //! The canonical in-memory view of a volume.
 
 use crate::ntfs_core::attr::{
-    AttrType, Content, FileName, Namespace, NtfsName, ReparsePoint, StandardInformation, Stream,
-    VolumeInformation, WslMetadata,
+    AttrType, Content, FileName, InterixKind, Namespace, NtfsName, ReparsePoint,
+    StandardInformation, Stream, VolumeInformation, WslMetadata,
 };
 use crate::ntfs_core::stream::read_stream_range;
 use crate::ntfs_core::{
@@ -30,6 +30,10 @@ pub struct File {
     /// Every other attribute, `$DATA` or not, in type then name order.
     pub streams: Vec<Stream>,
     pub reparse: Option<ReparsePoint>,
+    /// What the contents of the unnamed `$DATA` make of a file that has the system attribute
+    /// and is no reparse point: the symlinks and device nodes of Interix, which ntfs-3g
+    /// writes to this day.
+    pub interix: Option<InterixKind>,
     pub wsl: WslMetadata,
 }
 

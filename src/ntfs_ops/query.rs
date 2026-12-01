@@ -617,6 +617,7 @@ pub(crate) fn reparse_kind(kind: &ReparseKind) -> (&'static str, Option<String>)
         ReparseKind::Wof => ("wof", None),
         ReparseKind::Dedup => ("dedup", None),
         ReparseKind::Cloud => ("cloud", None),
+        ReparseKind::WslSpecial => ("wsl-special", None),
         ReparseKind::Unknown => ("unknown", None),
     }
 }
