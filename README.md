@@ -15,14 +15,14 @@ cargo install fswitch
 Or straight from the repository:
 
 ```sh
-cargo install --git https://github.com/lg-epitech/fs-tools
+cargo install --git https://github.com/lg-epitech/fswitch
 ```
 
 Or build from a local clone:
 
 ```sh
-git clone https://github.com/lg-epitech/fs-tools
-cd fs-tools
+git clone https://github.com/lg-epitech/fswitch
+cd fswitch
 cargo build --release
 # binary at ./target/release/fswitch
 ```

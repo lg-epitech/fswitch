@@ -15,7 +15,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/lg-epitech/fs-tools"
+repository = "https://github.com/lg-epitech/fswitch"
 readme = "README.md"
 publish = true
 
