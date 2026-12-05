@@ -322,6 +322,65 @@ fn refuses_what_it_cannot_work_with() {
     assert!(stdout.contains("--skip-bad-sectors"), "{stdout}");
 }
 
+#[test]
+fn help_says_how_every_command_is_used() {
+    // The help of `fswitch` itself says what there is to type for each of its commands, and
+    // for each step of a conversion: all but the options, which the help of each lists.
+    let steps = ["plan", "run", "rollback", "recover", "finalize"];
+    let steps = steps.map(|step| format!("fswitch migrate {step} [OPTIONS] <DEVICE>\n"));
+    let commands = [
+        "fswitch info [OPTIONS] <DEVICE>\n",
+        "fswitch audit [OPTIONS] <DEVICE>\n",
+        "fswitch find [OPTIONS] <DEVICE>\n",
+        "fswitch du [OPTIONS] <DEVICE>\n",
+        "fswitch inspect [OPTIONS] <DEVICE> <TARGET>\n",
+        "fswitch salvage [OPTIONS] --out <DIR> <DEVICE>\n",
+    ];
+    for flag in ["--help", "-h"] {
+        let (code, stdout, stderr) = fswitch(&[flag]);
+        assert_eq!((code, stderr.as_str()), (OK, ""));
+        let usages = commands
+            .iter()
+            .copied()
+            .chain(steps.iter().map(String::as_str));
+        for usage in usages {
+            assert!(stdout.contains(usage), "{usage}{stdout}");
+        }
+        // What every command is, it says as before, and where the options are.
+        assert!(stdout.contains("\n  salvage  Copy every file"), "{stdout}");
+        assert!(stdout.contains("`fswitch <COMMAND> --help`"), "{stdout}");
+        // Asking for help is no command of its own to learn the usage of.
+        assert!(!stdout.contains("fswitch help "), "{stdout}");
+    }
+    // The help of a conversion says the same of its steps, and of nothing else.
+    let (code, stdout, _) = fswitch(&["migrate", "--help"]);
+    assert_eq!(code, OK);
+    assert!(steps.iter().all(|step| stdout.contains(step)), "{stdout}");
+    assert!(!stdout.contains("fswitch info"), "{stdout}");
+    assert!(
+        stdout.contains("`fswitch migrate <COMMAND> --help`"),
+        "{stdout}"
+    );
+    // A command is told what it takes, as it always was, and one that is none is told
+    // what there is.
+    let (code, stdout, _) = fswitch(&["migrate", "finalize", "--help"]);
+    assert_eq!(code, OK);
+    let usage = "Usage: fswitch migrate finalize [OPTIONS] <DEVICE>\n";
+    assert!(
+        stdout.contains(usage) && stdout.contains("--htree"),
+        "{stdout}"
+    );
+    let (code, _, stderr) = fswitch(&["frobnicate"]);
+    assert_eq!(code, REFUSED);
+    assert!(stderr.contains(&steps[1]), "{stderr}");
+    // Every option says what it is for.
+    let (_, stdout, _) = fswitch(&["find", "--help"]);
+    for option in ["--min-size <BYTES>", "--max-size <BYTES>", "--type <KIND>"] {
+        let said = stdout.split_once(option).unwrap().1.trim_start();
+        assert!(said.starts_with("Keep "), "{option}: {stdout}");
+    }
+}
+
 /// Runs `fswitch migrate plan --json` and returns its exit code with what each refusal is about.
 fn plan(image: &Path, flags: &[&str]) -> (i32, Vec<String>) {
     let args = ["migrate", "plan", image.to_str().unwrap(), "--json"];
@@ -817,6 +876,8 @@ fn finalizing_with_a_warning_exits_with_1() {
     let named = ["--undo-file", undo.to_str().unwrap()];
     let (code, stdout, stderr) = fswitch(&[&["migrate", "finalize", image], &named[..]].concat());
     assert_eq!(code, WARNINGS, "{stdout}{stderr}");
+    // How far along it is is shown in a terminal, and nowhere else.
+    assert_eq!(stderr, "");
     assert!(stdout.starts_with("warning    "), "{stdout}");
     assert!(
         stdout.ends_with(

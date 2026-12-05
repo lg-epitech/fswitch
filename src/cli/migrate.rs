@@ -5,12 +5,13 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use fswitch::migrate::{
-    Direction, FinalizeReport, MigrateError, MigrateReport, OsDevice, Outcome, PartitionTypeBackup,
-    RecoverReport, RunOptions, UndoHost, UndoRecord, UndoSource, migrate_finalize, migrate_recover,
-    migrate_rollback, migrate_run,
+    Direction, FinalizeOptions, FinalizeReport, MigrateError, MigrateReport, OsDevice, Outcome,
+    PartitionTypeBackup, RecoverReport, RunOptions, UndoHost, UndoRecord, UndoSource,
+    migrate_finalize, migrate_recover, migrate_rollback, migrate_run,
 };
 
 use crate::cli::ntfs::{PlanReport, count, is_damage, print_json, size};
+use crate::cli::progress::{self, Watch};
 use crate::cli::source::SourceFs;
 use crate::cli::target::TargetFs;
 use crate::{CORRUPTION, Migrate, OK, Run, Volume, WARNINGS, Way};
@@ -48,7 +49,14 @@ pub(crate) fn run(step: &Migrate, out: &mut impl Write) -> Result<u8, Box<dyn Er
         }
         Migrate::Finalize { volume, htree } => {
             let device = OsDevice::open(&volume.device)?;
-            let report = migrate_finalize(device, &volume.device, host(volume), *htree)?;
+            let watch = Watch::start();
+            let options = FinalizeOptions {
+                htree: *htree,
+                progress: watch.told(),
+            };
+            let report = migrate_finalize(device, &volume.device, host(volume), &options);
+            watch.stop(report.is_ok());
+            let report = report?;
             if volume.json {
                 print_json(out, &report)?;
             } else {
@@ -86,6 +94,7 @@ fn convert(run: &Run, out: &mut impl Write) -> Result<u8, Box<dyn Error>> {
     };
     // One conversion so far. Another is another pair here, and what carries it out below.
     let (SourceFs::Ntfs, TargetFs::Ext4) = (fs, conversion.to);
+    let watch = Watch::start();
     let options = RunOptions {
         plan: conversion.options(),
         undo_file: volume.undo_file.clone(),
@@ -94,9 +103,12 @@ fn convert(run: &Run, out: &mut impl Write) -> Result<u8, Box<dyn Error>> {
         verify_full: run.verify_full,
         no_part_type: run.no_part_type,
         // What speaks against where a conversion runs is to be read before it has run.
-        warn: Some(|warning| eprintln!("fswitch: warning: {warning}")),
+        warn: Some(|warning| progress::say(&format!("fswitch: warning: {warning}"))),
+        progress: watch.told(),
     };
-    let report = match migrate_run(&device, &volume.device, &options) {
+    let ran = migrate_run(&device, &volume.device, &options);
+    watch.stop(ran.is_ok());
+    let report = match ran {
         Ok(report) => report,
         // A volume that is not converted is told why as a plan would tell it.
         Err(MigrateError::Ineligible(refusals)) => {

@@ -11,17 +11,17 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write as _};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ext4_plan::{ANCHOR_INO, BLOCK_SIZE, Extent, FSWITCH_INO, Kind, PlanBudget};
 use crate::ext4_plan::{PlanOptions, ROOT_INO, UNDO_INO};
-use crate::ext4_synth::{synthesize_header, synthesize_staging};
+use crate::ext4_synth::{Block, BlockSink, synthesize_header, synthesize_staging};
 use crate::ntfs_core::{BlockReader, FileReader, VolumeModel};
 use crate::ntfs_ops::PathIndex;
 use serde::Serialize;
@@ -29,11 +29,24 @@ use serde::Serialize;
 use crate::migrate::device::{self, Overlay, Partition, directory};
 use crate::migrate::part::{self, PartitionType, PartitionTypeBackup, Retype};
 use crate::migrate::preview::{self, Gate};
+use crate::migrate::progress::{Progress, Stage, Stages};
 use crate::migrate::seal::{self, Ext4, IMMUTABLE_FL};
 use crate::migrate::undo::{self, Found, UndoHost, UndoRecord, UndoSource, UndoState, absent};
 use crate::migrate::{BlockDevice, CommitShield, MigrateError, OsDevice, StagingGuard, on_host};
 
 const BLOCK: usize = BLOCK_SIZE as usize;
+/// How many files have what is past their ends zeroed at a time: as many blocks as the
+/// device is told of ahead.
+const AHEAD: usize = 512;
+/// How long the ends of files that were zeroed go without being made durable, at most. A
+/// disk that turns takes longer than that over one batch of them, and what does not would
+/// spend its time on little else if every batch were.
+const DURABLE_EVERY: Duration = Duration::from_secs(1);
+/// What a pipe holds, and so how much goes into one at a time.
+const PIPE: usize = 1 << 16;
+/// Where each of the five passes of `e2fsck` begins and the last one ends, in hundredths of
+/// the whole check: what `e2fsck` itself goes by for the bar that it draws.
+const PASSES: [u64; 6] = [0, 70, 90, 92, 95, 100];
 
 /// What [`migrate_run`] is free to decide.
 #[derive(Clone, Debug, Default)]
@@ -54,6 +67,8 @@ pub struct RunOptions {
     /// Told every warning as soon as there is one to give, which for a warning of where
     /// the conversion runs is before anything is written. The report has them all again.
     pub warn: Option<fn(&str)>,
+    /// Told how far along the conversion is, whenever that changes.
+    pub progress: Option<fn(&Progress)>,
 }
 
 /// How long each part of a conversion took. The volume is neither filesystem for no longer
@@ -116,6 +131,15 @@ pub struct RecoverReport {
     pub warnings: Vec<String>,
 }
 
+/// What [`migrate_finalize`] is free to decide.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FinalizeOptions {
+    /// Give the directories hash trees, which makes large ones fast to search.
+    pub htree: bool,
+    /// Told how far along the finalization is, whenever that changes.
+    pub progress: Option<fn(&Progress)>,
+}
+
 /// A conversion that there is no way back from any more.
 #[derive(Debug, Serialize)]
 pub struct FinalizeReport {
@@ -175,6 +199,27 @@ impl HostCopy {
     fn remove(&self) -> io::Result<()> {
         fs::remove_file(&self.path)?;
         self.dir.sync_all()
+    }
+}
+
+/// Where staged blocks go on their way to the volume, to tell how many of them have gone.
+struct Counted<'a, S> {
+    sink: S,
+    stages: &'a Stages,
+    done: u64,
+    /// How many blocks the plan has staged.
+    all: u64,
+}
+
+impl<S: BlockSink> BlockSink for Counted<'_, S> {
+    fn write_block(&mut self, block: u64, data: &Block) -> io::Result<()> {
+        self.sink.write_block(block, data)?;
+        self.done += 1;
+        if self.done.is_multiple_of(1024) {
+            let done = self.done.min(self.all);
+            self.stages.at(Stage::Staging, done, self.all);
+        }
+        Ok(())
     }
 }
 
@@ -342,8 +387,16 @@ pub fn migrate_run(
         ));
     }
     CommitShield::start_workers();
+    let order = [
+        Stage::Planning,
+        Stage::Staging,
+        Stage::Verifying,
+        Stage::Committing,
+    ];
+    let stages = Stages::new(options.progress, order.into());
 
     let started = Instant::now();
+    stages.at(Stage::Planning, 0, 0);
     let mut warnings = Vec::new();
     let mut warn = |warning: String| {
         if let Some(warn) = options.warn {
@@ -436,12 +489,20 @@ pub fn migrate_run(
     // Staged: all of ext4 but its header, in what NTFS has free.
     let started = Instant::now();
     let header = synthesize_header(&plan).concat();
-    synthesize_staging(&plan, device, &mut StagingGuard::new(&plan, device))?;
+    let mut sink = Counted {
+        sink: StagingGuard::new(&plan, device),
+        stages: &stages,
+        done: 0,
+        all: plan.budget.bytes_staged / BLOCK_SIZE,
+    };
+    stages.at(Stage::Staging, 0, sink.all);
+    synthesize_staging(&plan, device, &mut sink)?;
     device.sync_data()?;
     let stage_ms = started.elapsed().as_millis() as u64;
 
     // Verified: by everything that can tell without the header being there.
     let started = Instant::now();
+    stages.at(Stage::Verifying, 0, 0);
     let gate = Gate {
         device,
         path,
@@ -450,6 +511,7 @@ pub fn migrate_run(
         index: &index,
         header: &header,
         full: options.verify_full,
+        stages: &stages,
     };
     gate.verify()?;
     if model.fingerprint(device)? != fingerprint {
@@ -508,6 +570,7 @@ pub fn migrate_run(
     let on_volume = record.location[0].start * BLOCK_SIZE;
 
     let started = Instant::now();
+    stages.at(Stage::Committing, 0, 0);
     let mut written = Vec::from([&armed[..], &committed[..], &wipe[..], &header[..]]);
     written.extend(retyped.iter().flat_map(Retyped::buffers));
     let shield = CommitShield::new(&written)?;
@@ -1012,28 +1075,37 @@ fn roll_forward(
     })
 }
 
-/// Has `debugfs` carry out `requests` on `volume`, which go in through a pipe.
+/// Has `debugfs` carry out `requests` on `volume`, which go in through a pipe, and tells
+/// `sent` how many bytes of them have gone in: it carries them out as it reads them.
 ///
 /// It exits with 0 whatever becomes of them, and says what went wrong on standard error,
 /// where all that it has to say of a run that went well is its version.
-fn debugfs(volume: &OsStr, requests: &str) -> Result<(), MigrateError> {
+fn debugfs(volume: &OsStr, requests: &str, sent: &dyn Fn(u64)) -> Result<(), MigrateError> {
     let mut debugfs = Command::new("debugfs");
     let debugfs = debugfs.args(["-w", "-f", "-"]).arg(volume);
     let debugfs = debugfs.env("LC_ALL", "C").stdin(Stdio::piped());
     let debugfs = debugfs.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut debugfs = debugfs.spawn().map_err(preview::unrunnable("debugfs"))?;
-    let mut asked = debugfs.stdin.take().expect("stdin is piped");
+    let mut pipe = debugfs.stdin.take().expect("stdin is piped");
     // The requests are written while what debugfs says is read: neither waits for the other.
     let (asked, output) = thread::scope(|scope| {
-        let asked = scope.spawn(move || asked.write_all(requests.as_bytes()));
-        let output = debugfs.wait_with_output();
-        (asked.join(), output)
+        let output = scope.spawn(move || debugfs.wait_with_output());
+        let mut went = 0;
+        let asked = requests.as_bytes().chunks(PIPE).try_for_each(|chunk| {
+            pipe.write_all(chunk)?;
+            went += chunk.len() as u64;
+            sent(went);
+            io::Result::Ok(())
+        });
+        // The end of the requests is what debugfs exits at.
+        drop(pipe);
+        (asked, output.join())
     });
-    let output = output?;
+    let output = output.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
     let said = String::from_utf8_lossy(&output.stderr);
     let version = |line: &&str| line.starts_with("debugfs ") && !line.contains(':');
     let problems: Vec<&str> = said.lines().filter(|line| !version(line)).collect();
-    if matches!(asked, Ok(Ok(()))) && output.status.success() && problems.is_empty() {
+    if asked.is_ok() && output.status.success() && problems.is_empty() {
         return Ok(());
     }
     let problem = match problems.is_empty() {
@@ -1044,6 +1116,54 @@ fn debugfs(volume: &OsStr, requests: &str) -> Result<(), MigrateError> {
         tool: "debugfs",
         problem,
     })
+}
+
+/// Runs `e2fsck` with `flags` on `volume`, and returns what it exited with and what it
+/// printed. `told` is told how far along the check is, in thousandths of the whole.
+///
+/// With `-C 2`, `e2fsck` says so on standard error, a line at a time: the pass that it is
+/// in, how much of that pass is done, how much there is to it, and the volume.
+fn e2fsck(
+    flags: &str,
+    volume: &OsStr,
+    told: &dyn Fn(u64),
+) -> Result<(ExitStatus, Vec<u8>), MigrateError> {
+    let mut check = Command::new("e2fsck");
+    let check = check.args([flags, "-C", "2"]).arg(volume);
+    let check = check.env("LC_ALL", "C").stdin(Stdio::null());
+    let check = check.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut check = check.spawn().map_err(preview::unrunnable("e2fsck"))?;
+    let mut printed = check.stdout.take().expect("stdout is piped");
+    let said = BufReader::new(check.stderr.take().expect("stderr is piped"));
+    let thousandths = |line: &[u8]| {
+        let mut fields = str::from_utf8(line).ok()?.split(' ');
+        let mut number = || fields.next()?.parse::<u64>().ok();
+        let (pass, done, total) = (number()?, number()?, number()?);
+        let from = *PASSES.get(pass.checked_sub(1)? as usize)?;
+        let to = *PASSES.get(pass as usize)?;
+        let within = (to - from) * 10 * done.min(total) / total.max(1);
+        Some(from * 10 + within)
+    };
+    // What it prints is read while what it says is: neither waits for the other.
+    let printed = thread::scope(|scope| {
+        let printed = scope.spawn(move || {
+            let mut all = Vec::new();
+            printed.read_to_end(&mut all).map(|_| all)
+        });
+        let mut last = 0;
+        // Whatever else it says there is its version, or what it prints of a problem too.
+        for at in said.split(b'\n').map_while(Result::ok) {
+            if let Some(at) = thousandths(&at).filter(|&at| at > last) {
+                last = at;
+                told(at);
+            }
+        }
+        printed.join()
+    });
+    // It is waited for whatever became of what it printed.
+    let status = check.wait();
+    let printed = printed.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    Ok((status?, printed))
 }
 
 /// Adapter for `map_err` that makes an interruption of whatever stops a finalization once
@@ -1079,6 +1199,8 @@ fn finalizing<E: Into<MigrateError>>(step: &'static str) -> impl FnOnce(E) -> Mi
 /// so the claim is given up for each of the two, and it is looked at once more each time
 /// whether the volume is mounted nowhere and still the one that was opened.
 ///
+/// How far along all of this is goes to the `progress` of `options`, a stage at a time.
+///
 /// Whatever of this stops once it has begun is [`Interrupted`](MigrateError::Interrupted),
 /// and is taken up again by doing it once more, by a record that says that the volume is
 /// being finalized: the one in `/.fswitch`, which stays until the journal is there, and the
@@ -1087,8 +1209,9 @@ pub fn migrate_finalize(
     device: impl BlockDevice,
     path: &Path,
     host: UndoHost<'_>,
-    htree: bool,
+    options: &FinalizeOptions,
 ) -> Result<FinalizeReport, MigrateError> {
+    let htree = options.htree;
     let mut warnings = Vec::new();
     let not_on_probation = |why: &str| MigrateError::NotInProbation(why.into());
     // e2fsprogs is given the volume by its name, which is to be a name of what is open here,
@@ -1124,6 +1247,18 @@ pub fn migrate_finalize(
     // A finalization that stopped left a journal, or a record that says what was under way.
     let finalizing_already = |found: &Found| found.record.state == UndoState::Finalizing;
     let resumed = fs.has_journal || found.as_ref().is_some_and(finalizing_already);
+    // What there is to go through, for whoever is told how far along it is. A filesystem
+    // with a journal has what comes before the journal behind it.
+    let before = [Stage::Inodes, Stage::Tails, Stage::Freeing];
+    let before = before.iter().filter(|_| !fs.has_journal);
+    let after = [
+        Some(Stage::Journal),
+        Some(Stage::Record),
+        htree.then_some(Stage::Htree),
+        Some(Stage::Check),
+    ];
+    let order = before.copied().chain(after.into_iter().flatten());
+    let stages = Stages::new(options.progress, order.collect());
     let (record, host, files_unsealed, tails_zeroed) = if fs.has_journal {
         // Only finalizing adds a journal, and what it does next is to take the record out
         // of `/.fswitch`, and last of all the file from the host. Either that is still there
@@ -1154,7 +1289,7 @@ pub fn migrate_finalize(
                  to finalize",
             )
         })?;
-        end_probation(&device, path, &fs, found)?
+        end_probation(&device, path, &fs, found, &stages)?
     };
 
     // A directory only gets a hash tree in a filesystem that says it has them. Neither
@@ -1171,6 +1306,7 @@ pub fn migrate_finalize(
     drop(device);
     let journal = || {
         unchanged()?;
+        stages.at(Stage::Journal, 0, 0);
         preview::output("tune2fs", &["-O".as_ref(), features.as_ref(), volume])
     };
     journal().map_err(finalizing("adding the journal"))?;
@@ -1178,6 +1314,7 @@ pub fn migrate_finalize(
     // had no journal to say so. It goes from a volume that is claimed again, and that is
     // the one that the claim was given up on.
     let retired = || {
+        stages.at(Stage::Record, 0, 0);
         let device = OsDevice::open(path)?;
         if !device.same_file(path)? || identity(path)? != named {
             return Err(another());
@@ -1187,16 +1324,13 @@ pub fn migrate_finalize(
     retired().map_err(finalizing("removing the undo record"))?;
     // e2fsck takes no volume that another has claimed either, and the claim went with
     // what took the record away.
-    let check = |flags: &str, sound: &[i32]| {
-        let check = preview::run("e2fsck", &[flags.as_ref(), volume])?;
-        if check
-            .status
-            .code()
-            .is_some_and(|code| sound.contains(&code))
-        {
+    let check = |stage: Stage, flags: &str, sound: &[i32]| {
+        stages.at(stage, 0, 1000);
+        let (status, printed) = e2fsck(flags, volume, &|done| stages.at(stage, done, 1000))?;
+        if status.code().is_some_and(|code| sound.contains(&code)) {
             return Ok(());
         }
-        let problem = String::from_utf8_lossy(&check.stdout).trim().to_string();
+        let problem = String::from_utf8_lossy(&printed).trim().to_string();
         Err(MigrateError::Tool {
             tool: "e2fsck",
             problem,
@@ -1207,9 +1341,9 @@ pub fn migrate_finalize(
         // Rebuilding directories changes the filesystem, which e2fsck reports as it would
         // report having repaired one: by exiting with 1.
         if htree {
-            check("-fyD", &[0, 1])?;
+            check(Stage::Htree, "-fyD", &[0, 1])?;
         }
-        check("-fn", &[0])
+        check(Stage::Check, "-fn", &[0])
     };
     checked().map_err(finalizing("checking the filesystem"))?;
     // The file on the host was what a finalization that stopped is taken up again by. With
@@ -1258,12 +1392,13 @@ fn identity(path: &Path) -> io::Result<(u64, u64, u64)> {
 /// left to do.
 ///
 /// Returns the record, the copy of it on the host, and how many files were unsealed and
-/// how many had the end of their last block zeroed.
+/// how many had the end of their last block zeroed. `stages` is told how far along it is.
 fn end_probation(
     device: &dyn BlockDevice,
     path: &Path,
     fs: &Ext4<'_>,
     found: Found,
+    stages: &Stages,
 ) -> Result<(UndoRecord, Option<HostCopy>, u64, u64), MigrateError> {
     let not_on_probation = |why: &str| MigrateError::NotInProbation(why.into());
     let Found {
@@ -1311,7 +1446,14 @@ fn end_probation(
     let mut tails = Vec::new();
     let mut requests = String::new();
     let mut files_unsealed = 0;
+    // The inodes come in ascending order, and every few thousand of them are worth telling.
+    let mut told = 0;
+    stages.at(Stage::Inodes, 0, made.into());
     fs.sealed(made, |inode| {
+        if inode.ino / 4096 != told {
+            told = inode.ino / 4096;
+            stages.at(Stage::Inodes, inode.ino.into(), made.into());
+        }
         // A file that ends within a block was mapped where NTFS has it, with whatever its
         // cluster holds past that end. A block that was never written reads as zeroes
         // anyway, and a file that ends with a block has nothing past its end to look for.
@@ -1342,6 +1484,9 @@ fn end_probation(
         }
         Ok(())
     })?;
+    // The blocks are taken in the order that they lie in, whatever the order of the files
+    // that end in them: a disk that turns seeks no further than to the next of them.
+    tails.sort_unstable_by_key(|&(_, block, _)| block);
     // Zeroes only go where the contents of a file are: past the header, on the volume, and
     // in no block that holds a bitmap, inodes or a node of an extent tree instead.
     reserved.sort_by_key(|blocks| blocks.start);
@@ -1382,20 +1527,47 @@ fn end_probation(
         let durable = marked.and_then(|()| device.sync_data());
         durable.map_err(finalizing("marking the undo record"))?;
     }
+    // Writing part of a block takes the rest of it, which is read from the device first:
+    // one block at a time, each waited for, unless the device is told of them ahead. It is
+    // told of a batch of them before the first is written, to read them as many at once
+    // and in the order that suits it. What is zeroed is made durable as it goes, so that
+    // what is told as done is never far ahead of what is on the device, and the device is
+    // not left with all of it to write at the end.
     let zeroes = [0; BLOCK];
-    let mut zeroed = tails.iter().map(|&(_, block, tail)| {
-        device.write_all_at(block * BLOCK_SIZE + tail as u64, &zeroes[tail..])
-    });
-    let durable = zeroed
-        .try_for_each(|zeroed| zeroed)
-        .and_then(|()| device.sync_data());
+    let total = tails.len() as u64;
+    let (mut zeroed, mut durable) = (0, Instant::now());
+    let mut zero = |batch: &[(u32, u64, usize)]| -> io::Result<()> {
+        let blocks: Vec<u64> = batch.iter().map(|&(_, block, _)| block).collect();
+        for ahead in runs(&blocks) {
+            let len = (ahead.end - ahead.start) * BLOCK_SIZE;
+            device.will_need(ahead.start * BLOCK_SIZE, len);
+        }
+        for &(_, block, tail) in batch {
+            device.write_all_at(block * BLOCK_SIZE + tail as u64, &zeroes[tail..])?;
+        }
+        zeroed += batch.len() as u64;
+        if zeroed == total || durable.elapsed() >= DURABLE_EVERY {
+            device.sync_data()?;
+            durable = Instant::now();
+        }
+        stages.at(Stage::Tails, zeroed, total);
+        Ok(())
+    };
+    stages.at(Stage::Tails, 0, total);
+    let durable = tails.chunks(AHEAD).try_for_each(&mut zero);
     durable.map_err(finalizing("zeroing what NTFS left past the ends of files"))?;
 
     // e2fsprogs opens the volume itself. It stays claimed here meanwhile, so that nothing
     // mounts a filesystem that is half of what it is to be.
     let freed = || -> Result<(), MigrateError> {
+        // Told of before debugfs is started, and when an earlier attempt left it nothing
+        // to do: it is a stage that this has either way.
+        let all = requests.len() as u64;
+        stages.at(Stage::Freeing, 0, all);
         if !requests.is_empty() {
-            debugfs(path.as_ref(), &requests)?;
+            debugfs(path.as_ref(), &requests, &|sent| {
+                stages.at(Stage::Freeing, sent, all);
+            })?;
             // Every request may have failed without a word, so the volume is asked.
             let fs = Ext4::open(device, 0)?;
             let mut left = 0;
@@ -1436,7 +1608,7 @@ fn retire(device: &dyn BlockDevice, path: &Path, record: &UndoRecord) -> Result<
         } else {
             "rmdir /.fswitch\n"
         };
-        debugfs(path.as_ref(), requests)?;
+        debugfs(path.as_ref(), requests, &|_| {})?;
         // Every request may have failed without a word, so the volume is asked.
         let fs = Ext4::open(device, 0)?;
         let kept = fs.lookup(ROOT_INO, ".fswitch")? == Some(FSWITCH_INO)

@@ -123,6 +123,18 @@ pub(crate) fn inode_flags(file: &File) -> io::Result<u32> {
     Ok(flags[0] as u32)
 }
 
+/// Has the `len` bytes of `file` from `offset` on read into the page cache, without waiting
+/// for them: `POSIX_FADV_WILLNEED`. It is advice, which the kernel is free not to take, so
+/// nothing is made of whether it did.
+pub(crate) fn will_need(file: &File, offset: u64, len: u64) {
+    let (Ok(offset), Ok(len)) = (offset.try_into(), len.try_into()) else {
+        return;
+    };
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and the call reads
+    // and writes no memory of the process.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_WILLNEED) };
+}
+
 /// Asks for the pages of `buf` to stay in memory, and says whether they will.
 pub(crate) fn mlock(buf: &[u8]) -> bool {
     // SAFETY: the range is one that `buf` borrows, and locking a page changes nothing in it.

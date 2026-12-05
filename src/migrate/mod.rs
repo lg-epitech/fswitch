@@ -26,6 +26,7 @@ mod device;
 mod guard;
 mod part;
 mod preview;
+mod progress;
 mod seal;
 #[allow(unsafe_code)]
 mod sys;
@@ -37,12 +38,13 @@ use std::path::{Path, PathBuf};
 use crate::ext4_plan::Refusal;
 
 pub use commit::{
-    Direction, FinalizeReport, MigrateReport, Outcome, RecoverReport, RunOptions, Timings,
-    migrate_finalize, migrate_recover, migrate_rollback, migrate_run,
+    Direction, FinalizeOptions, FinalizeReport, MigrateReport, Outcome, RecoverReport, RunOptions,
+    Timings, migrate_finalize, migrate_recover, migrate_rollback, migrate_run,
 };
 pub use device::{BlockDevice, CommitShield, OsDevice};
 pub use guard::StagingGuard;
 pub use part::{PartitionType, PartitionTypeBackup, Patch, Retype, partition_type, retype};
+pub use progress::{Progress, Stage};
 pub use undo::{SealSummary, UndoHost, UndoRecord, UndoSource, UndoState};
 
 /// Why a volume was not converted, restored or finalized.
