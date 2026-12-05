@@ -1560,8 +1560,11 @@ fn end_probation(
     // e2fsprogs opens the volume itself. It stays claimed here meanwhile, so that nothing
     // mounts a filesystem that is half of what it is to be.
     let freed = || -> Result<(), MigrateError> {
+        // Told of before debugfs is started, and when an earlier attempt left it nothing
+        // to do: it is a stage that this has either way.
+        let all = requests.len() as u64;
+        stages.at(Stage::Freeing, 0, all);
         if !requests.is_empty() {
-            let all = requests.len() as u64;
             debugfs(path.as_ref(), &requests, &|sent| {
                 stages.at(Stage::Freeing, sent, all);
             })?;

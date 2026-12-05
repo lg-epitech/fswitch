@@ -505,10 +505,13 @@ impl Gate<'_> {
     ) -> Result<(), String> {
         let mut pending = vec![(self.position(ROOT_INO)?, root.to_owned())];
         self.entry(&pending[0].1, pending[0].0, sources, sample)?;
-        // How far along this is goes by the entries that were held against the plan, which
-        // has an inode for each: a file with more names than one is held against it once
-        // for each of them, and no more is told than there is.
-        let (mut walked, all) = (0u64, self.plan.inodes.len() as u64);
+        // How far along this is goes by the names that were held against the plan, of which
+        // a file with more links than one has as many.
+        let names = |inode: &Inode| match &inode.body {
+            Body::Directory { blocks, .. } => blocks.iter().flatten().skip(2).count() as u64,
+            _ => 0,
+        };
+        let (mut walked, all) = (0u64, self.plan.inodes.iter().map(names).sum::<u64>());
         while let Some((directory, path)) = pending.pop() {
             let mut expected: HashMap<_, _> = self
                 .entries(directory)?
@@ -528,7 +531,7 @@ impl Gate<'_> {
                 self.entry(&found, at, sources, sample)?;
                 walked += 1;
                 if walked.is_multiple_of(256) {
-                    self.stages.at(Stage::Verifying, walked.min(all), all);
+                    self.stages.at(Stage::Verifying, walked, all);
                 }
                 if kind == Kind::Directory {
                     pending.push((at, found));
