@@ -10,7 +10,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use fswitch::migrate::MigrateError;
 use fswitch::ntfs_core::FileReader;
 use fswitch::ntfs_ops::{FileTime, InspectTarget};
@@ -67,10 +67,13 @@ enum Command {
         /// Keep names that end in this extension
         #[arg(long)]
         ext: Option<String>,
+        /// Keep what is at least this large
         #[arg(long, value_name = "BYTES")]
         min_size: Option<u64>,
+        /// Keep what is at most this large
         #[arg(long, value_name = "BYTES")]
         max_size: Option<u64>,
+        /// Keep files alone, or directories alone
         #[arg(long = "type", value_enum)]
         kind: Option<EntryType>,
         /// Keep what was last modified at this time or later, in UTC
@@ -272,7 +275,8 @@ impl Migrate {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let parsed = cli::help::expanded(Cli::command()).try_get_matches();
+    let cli = match parsed.and_then(|parsed| Cli::from_arg_matches(&parsed)) {
         Ok(cli) => cli,
         Err(error) => {
             // Printing fails only if there is no one left to read it.
