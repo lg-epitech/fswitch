@@ -77,6 +77,8 @@ If power drops or a run stops partway through, settle it with:
 sudo fswitch migrate recover /dev/nvme0n1p3
 ```
 
+In a terminal, `run` and `finalize` show the stage they are in, a progress bar and an estimate of the time left. `finalize` rewrites the last block of every file, so on a hard disk holding hundreds of thousands of files it can take an hour or more; an interrupted `finalize` is resumed by running it again.
+
 Windows browser downloads often carry `Zone.Identifier` alternate data streams. Pass `--drop-zone-identifier` (or `--drop-ads` to drop all alternate data streams) to `plan` and `run` if they block conversion. Pass `--htree` to `finalize` if you have very large directories.
 
 ## Before migrating

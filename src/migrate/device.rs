@@ -7,7 +7,7 @@ use std::io::{self, Seek, SeekFrom};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::{fmt, str};
+use std::{fmt, str, thread};
 
 use crate::ntfs_core::BlockReader;
 
@@ -22,6 +22,11 @@ pub trait BlockDevice: BlockReader {
 
     /// Returns once everything written so far is on stable storage.
     fn sync_data(&self) -> io::Result<()>;
+
+    /// Says that the `len` bytes at `offset` are about to be read or written in part, for a
+    /// device that can fetch them ahead of that, many at a time and in the order that suits
+    /// it. It is a hint: nothing has to come of it, and nothing does by default.
+    fn will_need(&self, _offset: u64, _len: u64) {}
 
     /// Whether this is a block device rather than an image of one, which is what has a
     /// partition table entry, can be mounted, and takes the device-mapper to preview.
@@ -389,6 +394,10 @@ impl BlockDevice for OsDevice {
         self.file.sync_data()
     }
 
+    fn will_need(&self, offset: u64, len: u64) {
+        sys::will_need(&self.file, offset, len);
+    }
+
     fn is_block_device(&self) -> bool {
         self.block
     }
@@ -464,6 +473,14 @@ impl<'a> CommitShield<'a> {
             let _ = rayon::ThreadPoolBuilder::new().build_global();
         }
     }
+
+    /// Starts a thread for `work` that leaves the signals pending for good, as the threads
+    /// that volumes are parsed on do. Whatever is to run beside a commit is started so: a
+    /// thread that was not is one that a signal ends the process through, shield or none.
+    pub fn spawn(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let _mask = sys::block_signals()?;
+        thread::Builder::new().spawn(work).map(drop)
+    }
 }
 
 impl Drop for CommitShield<'_> {
@@ -489,7 +506,26 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use super::{Mount, devno, mounts, partition_at};
+    use super::{CommitShield, Mount, devno, mounts, partition_at};
+
+    /// The signals that the calling thread leaves pending, as the kernel has them: a bit
+    /// for each, the lowest for signal 1.
+    fn blocked() -> u64 {
+        let status = fs::read_to_string("/proc/thread-self/status").unwrap();
+        let mask = status.lines().find_map(|line| line.strip_prefix("SigBlk:"));
+        u64::from_str_radix(mask.unwrap().trim(), 16).unwrap()
+    }
+
+    #[test]
+    fn thread_beside_a_commit_leaves_the_signals_pending_and_its_starter_does_not() {
+        // SIGHUP, SIGINT, SIGQUIT, SIGPIPE and SIGTERM.
+        let ending = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 12 | 1 << 14;
+        let before = blocked();
+        let (told, heard) = std::sync::mpsc::channel();
+        CommitShield::spawn(move || told.send(blocked()).unwrap()).unwrap();
+        assert_eq!(heard.recv().unwrap() & ending, ending);
+        assert_eq!(blocked(), before);
+    }
 
     #[test]
     fn partition_is_what_sysfs_says_in_full_or_an_error() {

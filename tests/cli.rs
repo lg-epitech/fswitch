@@ -876,6 +876,8 @@ fn finalizing_with_a_warning_exits_with_1() {
     let named = ["--undo-file", undo.to_str().unwrap()];
     let (code, stdout, stderr) = fswitch(&[&["migrate", "finalize", image], &named[..]].concat());
     assert_eq!(code, WARNINGS, "{stdout}{stderr}");
+    // How far along it is is shown in a terminal, and nowhere else.
+    assert_eq!(stderr, "");
     assert!(stdout.starts_with("warning    "), "{stdout}");
     assert!(
         stdout.ends_with(

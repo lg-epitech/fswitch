@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex};
 use fswitch::ext4_plan::{ANCHOR_INO, BLOCK_SIZE, PlanOptions, UNDO_INO};
 use fswitch::ext4_synth::BlockSink;
 use fswitch::migrate::{
-    BlockDevice, Direction, MigrateError, OsDevice, Outcome, RunOptions, StagingGuard, UndoHost,
-    UndoRecord, UndoSource, UndoState, migrate_finalize, migrate_recover, migrate_rollback,
-    migrate_run, retype,
+    BlockDevice, Direction, FinalizeOptions, MigrateError, OsDevice, Outcome, Progress, RunOptions,
+    Stage, StagingGuard, UndoHost, UndoRecord, UndoSource, UndoState, migrate_finalize,
+    migrate_recover, migrate_rollback, migrate_run, retype,
 };
 use fswitch::ntfs_core::{AttrType, BlockReader, FileReader, InterixKind, MemReader};
 use fswitch::ntfs_ops::{PathIndex, audit};
@@ -217,6 +217,14 @@ fn options(undo: &Path) -> RunOptions {
         // Every file is small enough to read back in full, every time.
         verify_full: true,
         ..RunOptions::default()
+    }
+}
+
+/// What a finalization is free to decide: whether the directories get hash trees.
+fn finalizing(htree: bool) -> FinalizeOptions {
+    FinalizeOptions {
+        htree,
+        ..FinalizeOptions::default()
     }
 }
 
@@ -555,7 +563,7 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
     let committed = UndoRecord::parse(&fs::read(&undo).unwrap()).unwrap();
     let sealed = immutable(&image, committed.seal.inodes_used);
     assert!(sealed.contains(&ANCHOR_INO) && sealed.contains(&UNDO_INO));
-    let report = migrate_finalize(device, &image, host(Some(&undo)), true).unwrap();
+    let report = migrate_finalize(device, &image, host(Some(&undo)), &finalizing(true)).unwrap();
     // The two files of `/.fswitch` are removed, and no file that anyone gets to write to.
     assert_eq!(report.files_unsealed, sealed.len() as u64 - 2, "{report:?}");
     assert!(!report.resumed, "{report:?}");
@@ -623,7 +631,7 @@ fn finalize_zeroes_what_ntfs_left_past_the_end_of_files_and_frees_what_it_held()
     let device = OsDevice::open(&image).unwrap();
     let rolled = migrate_rollback(&device, &image, host(None));
     assert!(matches!(rolled, Err(MigrateError::NoUndo)), "{rolled:?}");
-    let again = migrate_finalize(device, &image, host(None), false);
+    let again = migrate_finalize(device, &image, host(None), &finalizing(false));
     assert!(
         matches!(again, Err(MigrateError::NotInProbation(_))),
         "{again:?}"
@@ -727,7 +735,14 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
     drop(device);
     let converted = fs::read(&image).unwrap();
     let committed = fs::read(&undo).unwrap();
-    let finalize = |host| migrate_finalize(OsDevice::open(&image).unwrap(), &image, host, false);
+    let finalize = |host| {
+        migrate_finalize(
+            OsDevice::open(&image).unwrap(),
+            &image,
+            host,
+            &finalizing(false),
+        )
+    };
     // Both copies of the record in `state`: the file, and the sector on the volume that
     // says which state the record is in.
     let mark = |state: UndoState| {
@@ -775,7 +790,7 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
     );
     let untouched = fs::read(&plain).unwrap();
     let device = OsDevice::open(&plain).unwrap();
-    let refused = migrate_finalize(device, &plain, host(None), false);
+    let refused = migrate_finalize(device, &plain, host(None), &finalizing(false));
     let Err(MigrateError::NotInProbation(why)) = refused else {
         panic!("{refused:?}")
     };
@@ -789,7 +804,7 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
         device: OsDevice::open(&image).unwrap(),
         left: AtomicUsize::new(2),
     };
-    let failed = migrate_finalize(dying, &image, host(Some(&undo)), false);
+    let failed = migrate_finalize(dying, &image, host(Some(&undo)), &finalizing(false));
     // That is no refusal: the volume was written to, and finalizing is what goes on.
     let interrupted = matches!(
         failed,
@@ -825,7 +840,7 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
     // Nothing that the first attempt did was past doing again: every file is still sealed,
     // and the four blocks are zeroed once more, by an attempt that says that it is no first.
     let sealed = immutable(&image, UndoRecord::parse(&record).unwrap().seal.inodes_used);
-    let report = migrate_finalize(device, &image, host(Some(&undo)), false).unwrap();
+    let report = migrate_finalize(device, &image, host(Some(&undo)), &finalizing(false)).unwrap();
     assert_eq!(report.tails_zeroed, 4, "{report:?}");
     assert_eq!(report.files_unsealed, sealed.len() as u64 - 2, "{report:?}");
     assert!(report.resumed, "{report:?}");
@@ -833,6 +848,203 @@ fn finalize_takes_a_volume_on_probation_and_nothing_else_and_ends_what_it_began(
     assert_reads(&image, &files);
     let root = String::from_utf8(debugfs(&image, "ls -p /")).unwrap();
     assert!(!root.contains("/.fswitch/") && !undo.exists(), "{root}");
+}
+
+/// What was asked of a volume, in the order that it was asked in.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// The bytes that are about to be read.
+    Ahead(Range<u64>),
+    Write(Range<u64>),
+    Sync,
+}
+
+/// A volume that keeps count of what is asked of it, and does it.
+struct Watched<D> {
+    device: D,
+    asked: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl<D: BlockDevice> BlockReader for Watched<D> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.device.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.device.len()
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for Watched<D> {
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let written = offset..offset + buf.len() as u64;
+        self.asked.lock().unwrap().push(Asked::Write(written));
+        self.device.write_all_at(offset, buf)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.asked.lock().unwrap().push(Asked::Sync);
+        self.device.sync_data()
+    }
+
+    fn will_need(&self, offset: u64, len: u64) {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(Asked::Ahead(offset..offset + len));
+        self.device.will_need(offset, len);
+    }
+
+    fn is_block_device(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn finalize_zeroes_the_ends_of_files_in_the_order_that_they_lie_in_and_reads_ahead() {
+    let (image, undo) = places("finalize-order");
+    fixture(&image);
+    let device = OsDevice::open(&image).unwrap();
+    migrate_run(&device, &image, &options(&undo)).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let watched = Watched {
+        device,
+        asked: asked.clone(),
+    };
+    let report = migrate_finalize(watched, &image, host(Some(&undo)), &finalizing(false)).unwrap();
+    let asked = asked.lock().unwrap();
+    // The record is marked first, in the sector that it begins with, and made durable
+    // before anything of NTFS's is written over.
+    let [Asked::Write(mark), Asked::Sync, zeroing @ ..] = &asked[..] else {
+        panic!("{asked:?}")
+    };
+    assert_eq!((mark.start % BLOCK_SIZE, mark.end - mark.start), (0, 512));
+    // Then the device is told of every block that a file ends in, before the first of them
+    // is written to: a block that is written in part is read first, and the device reads
+    // many at once where it would be waited for one at a time.
+    let ahead = zeroing
+        .iter()
+        .take_while(|asked| matches!(asked, Asked::Ahead(_)));
+    let ahead: Vec<_> = ahead.collect();
+    let within = |written: &Range<u64>| {
+        let covers = |asked: &&Asked| {
+            let Asked::Ahead(ahead) = asked else {
+                unreachable!()
+            };
+            let whole = ahead.start % BLOCK_SIZE == 0 && ahead.end % BLOCK_SIZE == 0;
+            whole && ahead.start <= written.start && written.end <= ahead.end
+        };
+        ahead.iter().any(covers)
+    };
+    // Each file gets what is past its end zeroed up to the end of its block, in the order
+    // that the blocks lie in, which is not the order of the files: no disk has to seek
+    // back for the next of them. All of it is durable before the files are unsealed.
+    let [zeroed @ .., Asked::Sync] = &zeroing[ahead.len()..] else {
+        panic!("{asked:?}")
+    };
+    let ends: Vec<_> = zeroed.iter().collect();
+    assert_eq!(ends.len() as u64, report.tails_zeroed, "{asked:?}");
+    let mut last = 0;
+    for end in ends {
+        let Asked::Write(written) = end else {
+            panic!("{asked:?}")
+        };
+        assert!(written.start % BLOCK_SIZE != 0 && written.end % BLOCK_SIZE == 0);
+        assert!(
+            written.end - written.start < BLOCK_SIZE && within(written),
+            "{asked:?}"
+        );
+        assert!(written.start > last, "{asked:?}");
+        last = written.start;
+    }
+    assert_ext4(&image);
+}
+
+static TOLD: Mutex<Vec<Progress>> = Mutex::new(Vec::new());
+
+/// Keeps what a step tells of how far along it is, for the one test that asks.
+fn told(progress: &Progress) {
+    TOLD.lock().unwrap().push(*progress);
+}
+
+/// Asserts that `told` is of the stages `order`, each in its turn and numbered by it, and
+/// that none of them ever went back or past its end. Returns the last that each had to tell.
+fn assert_told(told: &[Progress], order: &[Stage]) -> Vec<Progress> {
+    let mut last: Vec<Progress> = Vec::new();
+    for progress in told {
+        let at = order.iter().position(|&stage| stage == progress.stage);
+        let at = at.unwrap_or_else(|| panic!("{progress:?}"));
+        let numbered = (progress.step as usize, progress.steps as usize);
+        assert_eq!(numbered, (at + 1, order.len()), "{progress:?}");
+        assert!(progress.done <= progress.total, "{progress:?}");
+        match last.last_mut() {
+            Some(before) if before.stage == progress.stage => {
+                // A stage may only come to know how much there is to it once it is in it.
+                let total = before.total == 0 || progress.total == before.total;
+                let on = progress.done >= before.done && total;
+                assert!(on, "{before:?} {progress:?}");
+                *before = *progress;
+            }
+            _ => last.push(*progress),
+        }
+    }
+    let stages: Vec<Stage> = last.iter().map(|progress| progress.stage).collect();
+    assert_eq!(stages, order);
+    last
+}
+
+#[test]
+fn conversion_and_finalization_tell_how_far_along_they_are_stage_by_stage() {
+    let (image, undo) = places("progress");
+    fixture(&image);
+    let device = OsDevice::open(&image).unwrap();
+    let run = RunOptions {
+        progress: Some(told),
+        ..options(&undo)
+    };
+    migrate_run(&device, &image, &run).unwrap();
+    let ran = std::mem::take(&mut *TOLD.lock().unwrap());
+    let order = [
+        Stage::Planning,
+        Stage::Staging,
+        Stage::Verifying,
+        Stage::Committing,
+    ];
+    let last = assert_told(&ran, &order);
+    // Staging counts the blocks that it writes, and verifying the files that it judges.
+    assert!(last[1].total > 0 && last[2].total > 0, "{last:?}");
+
+    let finalize = FinalizeOptions {
+        htree: true,
+        progress: Some(told),
+    };
+    let report = migrate_finalize(device, &image, host(Some(&undo)), &finalize).unwrap();
+    let finalized = std::mem::take(&mut *TOLD.lock().unwrap());
+    let order = [
+        Stage::Inodes,
+        Stage::Tails,
+        Stage::Freeing,
+        Stage::Journal,
+        Stage::Record,
+        Stage::Htree,
+        Stage::Check,
+    ];
+    let last = assert_told(&finalized, &order);
+    // The ends of files are counted one by one, and every stage that can tell how far
+    // along it is gets to its end. Adding the journal and removing the record cannot.
+    let ended = |stage: &Progress| (stage.done, stage.total);
+    assert_eq!(ended(&last[1]), (report.tails_zeroed, report.tails_zeroed));
+    assert_eq!(ended(&last[3]), (0, 0));
+    assert_eq!(ended(&last[4]), (0, 0));
+    for stage in [&last[2], &last[5], &last[6]] {
+        assert!(stage.total > 0 && stage.done == stage.total, "{stage:?}");
+    }
+
+    // Nothing is told of what an earlier attempt got through. Here that is all of it.
+    let again = OsDevice::open(&image).unwrap();
+    let refused = migrate_finalize(again, &image, host(None), &finalize);
+    assert!(matches!(refused, Err(MigrateError::NotInProbation(_))));
+    assert_eq!(*TOLD.lock().unwrap(), []);
 }
 
 #[test]
@@ -1582,7 +1794,7 @@ fn partition_is_finalized_though_e2fsprogs_claims_it_for_itself() {
             // takes no block device that another has claimed, and the finalization stops
             // there, with the files unsealed, the anchor gone and no journal.
             let held = Held(Arc::clone(&device));
-            let failed = migrate_finalize(held, path, host(Some(&undo)), true);
+            let failed = migrate_finalize(held, path, host(Some(&undo)), &finalizing(true));
             let Err(MigrateError::Interrupted {
                 step: "adding the journal",
                 resume: "finalize",
@@ -1610,7 +1822,7 @@ fn partition_is_finalized_though_e2fsprogs_claims_it_for_itself() {
         // Doing it, or doing it once more, is all that it takes: on the first attempt for
         // a partition that nothing was begun on.
         let device = Arc::try_unwrap(device).unwrap();
-        let report = migrate_finalize(device, path, host(Some(&undo)), true).unwrap();
+        let report = migrate_finalize(device, path, host(Some(&undo)), &finalizing(true)).unwrap();
         let (unsealed, zeroed) = match stuck {
             true => (0, 0),
             false => (sealed.len() as u64 - 2, 4),
@@ -1624,7 +1836,7 @@ fn partition_is_finalized_though_e2fsprogs_claims_it_for_itself() {
         let device = OsDevice::open(path).unwrap();
         let rolled = migrate_rollback(&device, path, host(None));
         assert!(matches!(rolled, Err(MigrateError::NoUndo)), "{rolled:?}");
-        let again = migrate_finalize(device, path, host(None), true);
+        let again = migrate_finalize(device, path, host(None), &finalizing(true));
         assert!(
             matches!(again, Err(MigrateError::NotInProbation(_))),
             "{again:?}"
